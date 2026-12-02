@@ -83,7 +83,14 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    **Connect** (identity: model, serial, SDK, sensor size, bit depth, pixel size). Set exposure, gain,
    offset, binning and ROI and click **Apply Settings**; the label shows the values the camera SDK
    actually applied. **Start Live** shows a grayscale preview without keeping the frames.
-   Auto contrast and levels affect only the display; RAW16 data is unchanged.
+   Auto contrast and levels affect only the display; RAW16 data is unchanged. The histogram beside
+   the image is computed from a decimated copy; with *Auto contrast* off, drag its region to set the
+   black/white display levels. Pointing at the image shows the raw value and the sensor position
+   (frame pixel × bin + ROI start). The connection card shows the USB path reported by the SDK
+   (a USB3 camera on a USB2 host is highlighted) and, after **Apply Settings**, the read-only SDK
+   values of bandwidth, gamma, high-speed mode, flip, hardware/mono bin and cooler/fan/anti-dew where
+   the camera offers them. The application never changes these controls; high-speed mode or a flip is
+   highlighted because it changes the ADC depth or the frame geometry.
    **Stop Live** returns immediately; the current exposure finishes in the background (closing the
    window aborts it). **Save Raw Frame** is the only way the tab writes data: the next RAW16 frame goes
    to `data/camera_frame_<timestamp>/` (`frame_0000.npy` + `manifest.json` with device identity,
@@ -130,7 +137,11 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      timestamps and the SHA-256 of every raw file. Every HDX exposure is written and recorded immediately, followed by the per-point aggregate
      and camera frame. Completed and partial points survive interruption; raw paths cannot be overwritten.
    * **ENVI Cube** writes `data/run_<timestamp>_envi/cube.hdr|raw|json` (float32 BSQ,
-     forward points, camera dark subtracted) from the verified raw frames.
+     forward points, camera dark subtracted) from the verified raw frames. `cube.hdr` (cube version 3)
+     also lists band names, reported wavelengths, units, direction, dark/white status, camera model,
+     serial, SDK, exposure, gain, offset, binning, ROI, ADC bit depth, RAW16 saturation level and the
+     manifest SHA-256, all copied from the verified manifest; `cube.json` keeps the full records.
+     `analysis.cube_export.read_envi_header` reads it back.
    * **Review ROI…** picks a run from a table of `data/` (status, kind, channels, range,
      camera dark; Browse… for other folders) and opens a read-only review: all frames on one common
      display scale, two regions A/B (in full-resolution pixels of the stored frame), their
@@ -144,7 +155,9 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      `data/run_<timestamp>_roi_<stamp>/` (`roi_signals.csv`, `roi_forward_backward.csv`, `roi.json`
      with manifest/frame checksums, dark, settings and method, plus PNGs); the folder appears only
      when complete. The standard error is pixel scatter within one frame, not repeat-measurement
-     noise.
+     noise. Pointing at the image reads the stored pixel (raw, dark, signal, saturation and sensor
+     position); clicking plots that pixel's dark-subtracted (or white-corrected) spectrum in grey,
+     with saturated points in red. A single pixel has no uncertainty estimate.
    * **PDF Report** writes `reports/spectral_report_<timestamp>.pdf`, with the plot PNGs in
      `reports/plots/`.
    * **Load CSV…** reloads earlier results so you can re-plot them or build a new report.
@@ -176,7 +189,9 @@ camera: the Camera tab's live view and a scan never use it at the same time. Bui
 cmake -S hsi/lamda_hsi -B hsi/lamda_hsi/build -DLAMDA_HSI_BUILD_GUI=OFF
 cmake --build hsi/lamda_hsi/build --target asi_camd
 ```
-In simulation mode `devices/sim_camd.py` speaks the same protocol. The old ImGui app
+The Python client requires protocol version 3 (USB path in `READY`, read-only `controls` in the
+`CONFIG` reply); rebuild `asi_camd` after updating. In simulation mode `devices/sim_camd.py` speaks the
+same protocol. The old ImGui app
 (`hsi/lamda_hsi`, built with `LAMDA_HSI_BUILD_GUI=ON`) opens the monochromator serial port
 itself: never run it while this application is connected.
 

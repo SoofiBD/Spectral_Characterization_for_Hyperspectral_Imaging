@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGridLayout, Q
                                QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from acquisition.camera_measurement import record_camera_frame
-from devices.asi_camera import ASICameraClient, CameraError
+from analysis.roi_analysis import describe_pixel
+from devices.asi_camera import ASICameraClient, CameraError, controls_summary, usb_summary
 from gui.widgets import IntSpinBox, NumberSpinBox, commit_spinboxes, hint, set_role, set_state, side_column
 from gui.workers import run_task
 
@@ -158,6 +159,11 @@ class CameraPanel(QWidget):
         cf.addRow("Index:", self.index_spin)
         cf.addRow(self.connect_btn)
         cf.addRow(self.info_lbl)
+        self.usb_lbl = hint("")
+        self.usb_lbl.setToolTip("USB path and bandwidth reported by the camera SDK (read-only; never changed "
+                                "by this application). Details of USB errors are in the camera log.")
+        self.usb_lbl.hide()
+        cf.addRow(self.usb_lbl)
 
         cfg = QGroupBox("Exposure (RAW16)")
         self.exp_spin = NumberSpinBox(decimals=3, minimum=0.001, maximum=3_600_000, value=100, suffix=" ms")
@@ -186,6 +192,11 @@ class CameraPanel(QWidget):
                        "binning apply automatically; ROI needs Apply Settings."))
         sf.addRow(self.apply_btn)
         sf.addRow(self.applied_lbl)
+        self.controls_lbl = hint("")
+        self.controls_lbl.setToolTip("Other SDK controls as the camera reports them. This application only reads "
+                                     "them; high-speed mode or a flip needs checking before measurements.")
+        self.controls_lbl.hide()
+        sf.addRow(self.controls_lbl)
 
         self.live_btn = QPushButton(LIVE_TEXT[False], checkable=True)
         self.live_btn.setObjectName("accent")
@@ -195,7 +206,8 @@ class CameraPanel(QWidget):
                                  "data/camera_frame_<time>/ (Ctrl+S)")
         self.folder_btn = QPushButton("Open Saved Folder")
         self.auto_chk = QCheckBox("Auto contrast", checked=True)
-        self.auto_chk.setToolTip("Display scaling only; the recorded RAW16 data is never changed")
+        self.auto_chk.setToolTip("Display scaling only; the recorded RAW16 data is never changed. Untick to set "
+                                 "the black/white levels by dragging the histogram region.")
         bar = QHBoxLayout()
         for w in (self.live_btn, self.save_btn, self.folder_btn):
             bar.addWidget(w)
@@ -206,7 +218,7 @@ class CameraPanel(QWidget):
         self.stats_lbl.setObjectName("metric")
         self.sat_lbl = QLabel("Saturated: —")
         self.sat_lbl.setObjectName("metric")
-        self.sat_lbl.setToolTip("Pixels at the camera's maximum value; their intensities are clipped")
+        self.sat_lbl.setToolTip("Pixels at the camera's maximum value (clipped) or at zero (offset may be too low)")
         self.saved_lbl = hint("Live frames are temporary; only Save Raw Frame writes data.")
         self.stats_lbl.hide()  # shown with the first frame
         self.sat_lbl.hide()
@@ -214,6 +226,9 @@ class CameraPanel(QWidget):
         stats.addWidget(self.stats_lbl)
         stats.addWidget(self.sat_lbl)
         stats.addWidget(self.saved_lbl, 1)
+        self.pixel_lbl = hint("")
+        self.pixel_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._shown_settings: dict | None = None  # settings of the displayed frame, for sensor coordinates
 
         self.view = pg.PlotWidget()
         self.view.setAspectLocked(True)
@@ -221,16 +236,31 @@ class CameraPanel(QWidget):
         self.image = pg.ImageItem(axisOrder="row-major")
         self.image.setAutoDownsample(True)
         self.view.addItem(self.image)
+        self.view.scene().sigMouseMoved.connect(self._mouse_moved)
+        # Histogram of a decimated copy (pyqtgraph samples about 200x200 pixels); its region sets the
+        # display levels only. Grayscale is kept: the colour gradient editor is hidden.
+        self.hist = pg.HistogramLUTWidget(image=self.image)
+        self.hist.item.gradient.hide()
+        self.hist.item.region.setMovable(False)
+        self.hist.setToolTip("Raw counts of the displayed frame (decimated). Drag the region to set display "
+                             "levels when Auto contrast is off.")
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.view, 1)
+        row.addWidget(self.hist)
+        self.page = page
         self.placeholder = QLabel()
         self.placeholder.setObjectName("placeholder")
         self.placeholder.setAlignment(Qt.AlignCenter)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.placeholder)
-        self.stack.addWidget(self.view)
+        self.stack.addWidget(page)
 
         right = QVBoxLayout()
         right.addLayout(bar)
         right.addLayout(stats)
+        right.addWidget(self.pixel_lbl)
         right.addWidget(self.stack, 1)
         root = QHBoxLayout(self)
         root.addWidget(side_column(conn, cfg))
@@ -239,6 +269,7 @@ class CameraPanel(QWidget):
         self.connect_btn.clicked.connect(self._toggle_connect)
         self.apply_btn.clicked.connect(self._apply)
         self.live_btn.toggled.connect(self._toggle_live)
+        self.auto_chk.toggled.connect(self._auto_toggled)
         self.save_btn.clicked.connect(self.save_frame)
         self.folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.run_dir))))
         # ROI is left out: its four fields are edited one at a time and an intermediate ROI could be
@@ -287,7 +318,7 @@ class CameraPanel(QWidget):
         self.folder_btn.setEnabled(self.run_dir is not None)
         set_role(self.info_lbl, "statusOk" if c else "statusIdle")
         if self.image.image is not None:
-            self.stack.setCurrentWidget(self.view)
+            self.stack.setCurrentWidget(self.page)
         else:
             self.placeholder.setText("Press  ▶ Start Live  (F5) to see the camera image" if c else
                                      "Connect a camera to begin\n\nChoose the source on the left, "
@@ -331,8 +362,9 @@ class CameraPanel(QWidget):
                                   f"{' (SIM)' if client.simulated else ''}\nSDK {i.get('sdk', '?')}, "
                                   f"{i.get('max_width')}×{i.get('max_height')} px, {i.get('bit_depth')} bit, "
                                   f"{i.get('pixel_um')} µm")
+            self._show_usb()
             self.connection_changed.emit(True)
-            self.log_message.emit(f"Camera connected: {self.info_lbl.text().splitlines()[0]}")
+            self.log_message.emit(f"Camera connected: {self.info_lbl.text().splitlines()[0]}; {self.usb_lbl.text()}")
 
         def fail(msg):
             self.info_lbl.setText(f"Connection failed: {msg}")
@@ -366,6 +398,8 @@ class CameraPanel(QWidget):
             self.preview_dir = None
         self.info_lbl.setText("Not connected")
         self.applied_lbl.setText("Applied: —")
+        self.usb_lbl.hide()
+        self.controls_lbl.hide()
         self.connection_changed.emit(False)
         self._update_state()
 
@@ -373,8 +407,18 @@ class CameraPanel(QWidget):
         path = getattr(self.client, "log_path", None)
         return f" (camera log: {path})" if path else ""
 
+    def _show_usb(self, settings: dict | None = None):
+        if self.client is None:
+            return
+        text, warn = usb_summary(self.client.info, settings)
+        self.usb_lbl.setText(text)
+        set_state(self.usb_lbl, "warn" if warn else "")
+        self.usb_lbl.show()
+
     def _client_lost(self, message: str):
-        self.log_message.emit(message + self._log_hint())
+        # The USB path seen at connect helps find the cause (e.g. a USB2 hub); no automatic retry.
+        usb = f"; last USB path: {self.usb_lbl.text()}" if self.client is not None and self.usb_lbl.text() else ""
+        self.log_message.emit(message + usb + self._log_hint())
         client = self.client
         if client is not None:
             client.close()  # process already ended: no QUIT wait; closes pipes and the log
@@ -400,6 +444,11 @@ class CameraPanel(QWidget):
                  on_error=self._command_failed, on_finished=self._command_done)
 
     def _show_applied(self, s: dict):
+        self._show_usb(s)
+        text, warn = controls_summary(s)
+        self.controls_lbl.setText(text)
+        self.controls_lbl.setVisible(bool(text))
+        set_state(self.controls_lbl, "warn" if warn else "")
         x, y, w, h = s["roi"]
         self.applied_lbl.setText(f"Applied (camera): {s['exposure_us'] / 1000:g} ms, gain {s['gain']}, "
                                  f"offset {s['offset']}, bin {s['bin']}, ROI {x},{y} {w}×{h}, {s['format']}"
@@ -464,6 +513,30 @@ class CameraPanel(QWidget):
         if thread is self._live:
             self.live_btn.setChecked(False)
 
+    def _mouse_moved(self, pos):
+        point = self.view.getViewBox().mapSceneToView(pos)
+        self.read_pixel(point.x(), point.y())
+
+    def read_pixel(self, x: float, y: float) -> str | None:
+        """Raw RAW16 value under the pointer (the displayed array is the full-resolution frame)."""
+        frame = self.image.image
+        if frame is None or x < 0 or y < 0 or int(y) >= frame.shape[0] or int(x) >= frame.shape[1]:
+            return None
+        x, y = int(x), int(y)
+        value = int(frame[y, x])
+        maximum = self.client.info.get("max_intensity", 65535) if self.client is not None else 65535
+        text = (f"{describe_pixel(self._shown_settings or {}, frame.shape, x, y)}: raw {value}"
+                + ("  SATURATED" if value >= maximum else ""))
+        self.pixel_lbl.setText(text)
+        return text
+
+    def _auto_toggled(self, auto: bool):
+        self.hist.item.region.setMovable(not auto)
+        if not auto:  # manual levels start at the full RAW16 range; the histogram region edits them
+            maximum = self.client.info.get("max_intensity", 65535) if self.client is not None else 65535
+            self.image.setLevels((0, maximum))
+            self.hist.item.imageChanged()
+
     def _draw_latest(self):
         if self._live is None:
             return
@@ -471,26 +544,28 @@ class CameraPanel(QWidget):
         if latest is None:
             return
         frame, meta = latest
+        self._shown_settings = meta.get("settings")
         maximum = self.client.info.get("max_intensity", 65535) if self.client is not None else 65535
         if self.auto_chk.isChecked():  # display scaling only: the RAW16 array is never modified
             step = max(1, int(np.sqrt(frame.size / 250_000)))
             lo, hi = np.percentile(frame[::step, ::step], (0.5, 99.5))
             levels = (float(lo), float(hi) if hi > lo else float(lo) + 1)
-        else:
-            levels = (0, maximum)
-        self.image.setImage(frame, autoLevels=False, levels=levels)
-        self.stack.setCurrentWidget(self.view)
+            self.image.setImage(frame, autoLevels=False, levels=levels)
+        else:  # manual: keep the levels set from the histogram region
+            self.image.setImage(frame, autoLevels=False)
+        self.stack.setCurrentWidget(self.page)
         self._shown += 1
         elapsed = time.monotonic() - self._fps_clock
         if elapsed >= 1:
             self.fps, self._shown, self._fps_clock = self._shown / elapsed, 0, time.monotonic()
         saturated = int(np.count_nonzero(frame >= maximum))
+        zeros = int(np.count_nonzero(frame == 0))
         self.stats_lbl.setText(f"{frame.shape[1]}×{frame.shape[0]} px · {self.fps:.1f} fps · "
                                f"min {int(frame.min())}  max {int(frame.max())}  mean {frame.mean():.1f}")
-        self.sat_lbl.setText(f"Saturated: {saturated} px")
+        self.sat_lbl.setText(f"Saturated: {saturated} px" + (f" · zero: {zeros} px" if zeros else ""))
         self.stats_lbl.show()
         self.sat_lbl.show()
-        set_state(self.sat_lbl, "warn" if saturated else "")
+        set_state(self.sat_lbl, "warn" if saturated or zeros else "")
 
     def save_frame(self):
         if self.client is None or self._external_busy:
@@ -511,8 +586,10 @@ class CameraPanel(QWidget):
         def ok(session):
             self._show_applied(client.settings)
             meta = session.manifest["points"][0]["camera"]
-            self.image.setImage(np.load(root / meta["file"], allow_pickle=False), autoLevels=True)
-            self.stack.setCurrentWidget(self.view)
+            self._shown_settings = meta.get("settings")
+            self.image.setImage(np.load(root / meta["file"], allow_pickle=False),
+                                autoLevels=self.auto_chk.isChecked())
+            self.stack.setCurrentWidget(self.page)
             self._on_saved(str(root))
 
         def fail(msg):

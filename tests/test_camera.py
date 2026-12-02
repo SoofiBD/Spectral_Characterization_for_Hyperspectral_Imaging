@@ -81,6 +81,7 @@ def main():
         wait(app, lambda: cam.client is not None and cam.live_btn.isEnabled(), what="camera connect")
         assert not win.mono.is_connected and not win.hdx.is_connected
         assert cam.client.simulated and "SIM0000" in cam.info_lbl.text()
+        assert cam.usb_lbl.text() == "USB3 camera, USB3 host" and cam.usb_lbl.property("state") == ""
         preview = cam.preview_dir
         assert preview.name.startswith(PREVIEW_PREFIX)
         cam.live_btn.setChecked(True)
@@ -97,8 +98,21 @@ def main():
         cam.apply_btn.click()
         wait(app, lambda: "bin 2" in cam.applied_lbl.text() and cam.image.image is not None
              and cam.image.image.shape == (1504, 1504), what="applied settings")
+        assert cam.controls_lbl.text().startswith("SDK (read-only): gamma 50, high-speed off")
+        assert cam.controls_lbl.property("state") == ""
         displayed = cam.image.image.copy()
         cam.auto_chk.setChecked(False)  # contrast is display-only
+        # Manual levels: the histogram region sets display levels; they persist over new live frames.
+        assert cam.hist.item.region.movable and tuple(cam.image.levels) == (0, 65532)
+        cam.hist.item.region.setRegion((300, 900))  # stands in for dragging the region
+        shown = cam._live.frames
+        wait(app, lambda: cam._live.frames >= shown + 2, what="frames after manual levels")
+        assert tuple(cam.image.levels) == (300, 900), cam.image.levels
+        text = cam.read_pixel(3.5, 1.2)  # bin 2, full-frame ROI: frame pixel (3, 1) = sensor 6-7, 2-3
+        assert text.startswith("frame (3, 1), sensor x 6–7, y 2–3 (bin 2): raw "), text
+        assert f"raw {int(cam.image.image[1, 3])}" in text and cam.read_pixel(-1, 0) is None
+        hist_x, hist_y = cam.hist.item.plot.getData()
+        assert hist_x is not None and hist_y.sum() < cam.image.image.size  # histogram of a decimated copy
         cam.save_btn.click()  # recording during live view: the live thread records its next frame
         wait(app, lambda: cam.run_dir is not None, what="saved frame")
         manifest, good, problems = load_verified(cam.run_dir)
@@ -238,6 +252,7 @@ def main():
         assert stopped.startswith("Camera live view stopped:") and released.startswith("Camera process ended"), logs
         log_hint = f"(camera log: {lost_log})"
         assert stopped.endswith(log_hint) and released.endswith(log_hint), logs
+        assert "last USB path: USB3 camera, USB3 host, bandwidth 40% (read-only)" in released, released
         print("camera loss during live view handled OK")
 
         # 7) Close while live: exposure aborted, preview folder removed, process ended.

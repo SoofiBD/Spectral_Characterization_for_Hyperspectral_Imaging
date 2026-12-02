@@ -108,6 +108,33 @@ def check_boxes(boxes, shape) -> tuple[Box, Box]:
     return tuple(out)
 
 
+def sensor_pixel(settings: dict, shape, x: int, y: int) -> tuple[int, int, int] | None:
+    """Unbinned sensor origin (sx, sy) and bin size of stored-frame pixel (x, y); the pixel covers
+    sensor columns sx..sx+bin-1 and rows sy..sy+bin-1. The ASI start position is in binned pixels.
+    None when the recorded ROI size does not match the frame (geometry cannot be trusted)."""
+    h, w = shape
+    if not (0 <= x < w and 0 <= y < h):
+        raise ValueError(f"Pixel ({x}, {y}) is outside the {w}×{h} frame")
+    try:
+        rx, ry, rw, rh = (int(v) for v in settings["roi"])
+        binning = int(settings["bin"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (rw, rh) != (w, h) or binning < 1 or rx < 0 or ry < 0:
+        return None
+    return (rx + x) * binning, (ry + y) * binning, binning
+
+
+def describe_pixel(settings: dict, shape, x: int, y: int) -> str:
+    """'x, y' of the stored frame plus its sensor location, for pixel readouts."""
+    sensor = sensor_pixel(settings, shape, x, y)
+    if sensor is None:
+        return f"frame ({x}, {y}), sensor position unknown (recorded ROI does not match the frame)"
+    sx, sy, b = sensor
+    where = f"sensor ({sx}, {sy})" if b == 1 else f"sensor x {sx}–{sx + b - 1}, y {sy}–{sy + b - 1} (bin {b})"
+    return f"frame ({x}, {y}), {where}"
+
+
 def region_stats(frame, dark, box: Box, max_intensity=None) -> dict:
     """Mean, pixel scatter, standard error and saturated-pixel count of frame - dark in one box."""
     x0, y0, x1, y1 = box
@@ -178,6 +205,34 @@ def analyze(run: CameraRun, boxes, white: CameraRun | None = None) -> list[dict]
             row.update(reflectance_ratio_a_b=wr, reflectance_ratio_a_b_sem=swr)
             flags.append(wwhy and f"reflectance_ratio:{wwhy}")
         row["flags"] = _flags(*flags)
+        rows.append(row)
+    return rows
+
+
+def pixel_spectrum(run: CameraRun, x: int, y: int, white: CameraRun | None = None) -> list[dict]:
+    """Dark-subtracted signal of one stored-frame pixel at every verified frame; with a white run,
+    also signal / white signal (NaN when the white pixel is saturated or not positive). One pixel
+    has no scatter estimate, so no uncertainty is given."""
+    h, w = run.shape
+    if not (0 <= x < w and 0 <= y < h):
+        raise ValueError(f"Pixel ({x}, {y}) is outside the {w}×{h} frame")
+    box = (x, y, x + 1, y + 1)
+    lookup = {}
+    if white is not None:
+        check_white(run, white)
+        lookup = {(p["direction"], p["target_nm"]): f for p, f in zip(white.points, white.frames)}
+    rows = []
+    for point, frame in zip(run.points, run.frames):
+        s = region_stats(frame, run.dark, box, run.max_intensity)
+        row = {"direction": point["direction"], "target_nm": point["target_nm"], "signal": s["mean"],
+               "saturated": s["saturated"]}
+        if white is not None:
+            wframe = lookup.get((point["direction"], point["target_nm"]))
+            if wframe is None:
+                raise ValueError(f"White reference has no {point['direction']} frame at {point['target_nm']:g} nm")
+            ws = region_stats(wframe, white.dark, box, white.max_intensity)
+            ok = not ws["saturated"] and ws["mean"] > 0
+            row["reflectance"] = s["mean"] / ws["mean"] if ok else float("nan")
         rows.append(row)
     return rows
 

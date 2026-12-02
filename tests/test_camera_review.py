@@ -162,6 +162,17 @@ class AnalysisTests(unittest.TestCase):
         self.assertFalse((self.tmp / "data" / "run_a_roi_2").exists())
         self.assertFalse(list((self.tmp / "data").glob(".*partial")))
 
+    def test_sensor_pixel_mapping(self):
+        settings = {"bin": 2, "roi": [10, 4, 16, 8]}  # start position in binned pixels
+        self.assertEqual(ra.sensor_pixel(settings, (8, 16), 0, 0), (20, 8, 2))
+        self.assertEqual(ra.sensor_pixel(settings, (8, 16), 15, 7), (50, 22, 2))
+        self.assertEqual(ra.describe_pixel(settings, (8, 16), 1, 0), "frame (1, 0), sensor x 22–23, y 8–9 (bin 2)")
+        self.assertEqual(ra.describe_pixel(dict(SETTINGS), (8, 16), 3, 2), "frame (3, 2), sensor (3, 2)")
+        self.assertIsNone(ra.sensor_pixel(settings, (8, 24), 0, 0))  # recorded ROI disagrees with the frame
+        self.assertIsNone(ra.sensor_pixel({"bin": 1}, (8, 16), 0, 0))  # legacy settings without ROI
+        with self.assertRaises(ValueError):
+            ra.sensor_pixel(settings, (8, 16), 16, 0)
+
     def test_preset_round_trip_and_geometry_check(self):
         run = ra.load_camera_run(self.root)
         preset = ra.save_preset(self.tmp / "preset.json", run, BOXES)
@@ -173,6 +184,25 @@ class AnalysisTests(unittest.TestCase):
             ra.load_preset(preset, other)
         with self.assertRaisesRegex(ValueError, "acquisition"):
             ra.save_preset(self.root / "p.json", run, BOXES)
+
+    def test_pixel_spectrum(self):
+        run = ra.load_camera_run(self.root)
+        before = sha(self.root)
+        rows = ra.pixel_spectrum(run, 2, 3)
+        self.assertEqual([(r["direction"], r["target_nm"]) for r in rows], list(self.frames))
+        for r, frame in zip(rows, self.frames.values()):
+            self.assertEqual(r["signal"], float(frame[3, 2]) - 100)
+            self.assertEqual(r["saturated"], 0)
+        white_frames = {k: two_level(800, 800) for k in self.frames}
+        white_frames[("forward", 600.0)][3, 2] = MAX  # saturated white pixel gives no reflectance
+        white = ra.load_camera_run(make_run(self.tmp / "white_px", white_frames, kind="white"))
+        rows = ra.pixel_spectrum(run, 2, 3, white)
+        expected = (float(self.frames[("forward", 500.0)][3, 2]) - 100) / (float(white_frames[("forward", 500.0)][3, 2]) - 100)
+        self.assertAlmostEqual(rows[0]["reflectance"], expected)
+        self.assertTrue(math.isnan(rows[2]["reflectance"]))
+        with self.assertRaises(ValueError):
+            ra.pixel_spectrum(run, 16, 0)
+        self.assertEqual(sha(self.root), before)
 
     def test_white_reference_reuses_boxes(self):
         run = ra.load_camera_run(self.root)
@@ -251,6 +281,21 @@ class ReviewDialogTests(unittest.TestCase):
         dialog.slider.setValue(2)
         self.assertEqual(dialog.choice.currentIndex(), 2)
         self.assertIn("backward", dialog.frame_lbl.text())
+        # Pixel readout: the display sample at (x, y) is frame[y*SCALE, x*SCALE]; raw files unchanged.
+        x, y = 70, 9
+        raw = int(frames[("backward", 500.0)][y, x])
+        text = dialog.read_pixel(x / dialog.SCALE + 0.4, y / dialog.SCALE + 0.4)
+        self.assertIn(f"raw {raw}, dark 100, signal {raw - 100}", text)
+        self.assertIn("sensor position unknown", text)  # SETTINGS ROI is 16×8, these frames are 128×64
+        self.assertIsNone(dialog.read_pixel(-1, 0))
+        rows = dialog.select_pixel(x / dialog.SCALE, y / dialog.SCALE)  # white mode is on: reflectance too
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows, ra.pixel_spectrum(dialog.run, x, y, dialog.white))
+        self.assertIn("reflectance", rows[0])
+        self.assertIn("pixel frame (70, 9)", dialog.signal_plot.plotItem.titleLabel.text)
+        dialog.mode.setCurrentIndex(0)  # counts mode keeps the pixel and drops reflectance
+        self.assertNotIn("reflectance", dialog.pixel_rows[0])
+        self.assertEqual(dialog.select_pixel(-1, 0), [])
         out = dialog.save()
         self.assertIsNotNone(out, self.messages)
         self.assertTrue({"roi.json", "roi_signals.csv", "roi_signals.png", "roi_ratio.png",

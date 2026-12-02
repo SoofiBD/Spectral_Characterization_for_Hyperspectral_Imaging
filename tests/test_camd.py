@@ -42,7 +42,17 @@ def with_camera(root):
     try:
         assert cam.info['sdk']=='fake-sdk-test-only'
         assert cam.info['max_intensity']==65532
-        cam.configure(2000,100,50,1,(0,0,64,32))
+        assert cam.info['protocol_version']==3 and cam.info['usb3_camera'] is True and cam.info['usb3_host'] is True
+        applied=cam.configure(2000,100,50,1,(0,0,64,32))
+        # read-only telemetry: the fake SDK rejects any bandwidth set, so this also proves none is sent
+        assert applied['controls']['bandwidth_overload']=={'value':40,'auto':False},applied
+        assert applied['controls']['gamma']=={'value':50,'auto':False} and applied['controls']['fan_on'] is None
+        assert set(applied['controls'])=={'bandwidth_overload','gamma','high_speed_mode','flip','hardware_bin',
+                                          'mono_bin','cooler_on','cooler_power_perc','target_temp_c','fan_on',
+                                          'anti_dew_heater'},applied
+        assert driver.controls_summary(applied)==('SDK (read-only): gamma 50, high-speed off, hardware bin off, '
+                                                  'mono bin off, flip none, cooler off, 0% power',False)
+        assert driver.usb_summary(cam.info,applied)==('USB3 camera, USB3 host, bandwidth 40% (read-only)',False)
         cam.expose(root/'raw.npy')
         raw=np.load(root/'raw.npy')
         assert raw.dtype==np.uint16 and raw.shape==(32,64)
@@ -114,11 +124,20 @@ def startup_failures(root):
         assert str(exc)=='no ASI camera found (SDK reported 0 connected)',exc
     finally:
         os.environ.pop('FAKE_ASI_NO_CAMERA')
+    os.environ.update(FAKE_ASI_USB2_HOST='1',FAKE_ASI_NO_BANDWIDTH='1')
     cam=driver.ASICameraClient(log_path=log)  # the next start opens the camera normally
     try:
         assert cam.info['model']=='Test RAW16 camera'
+        assert cam.info['usb3_camera'] is True and cam.info['usb3_host'] is False
+        applied=cam.configure(2000,100,50,1,(0,0,64,32))
+        assert applied['controls']['bandwidth_overload'] is None,applied  # not in caps: null, CONFIG still OK
+        assert applied['controls']['gamma'] is not None
+        text,warn=driver.usb_summary(cam.info,applied)
+        assert warn and text.startswith('USB3 camera on a USB2 host'),text
     finally:
         cam.close()
+        for key in ('FAKE_ASI_USB2_HOST','FAKE_ASI_NO_BANDWIDTH'):
+            os.environ.pop(key)
     print('startup failures: numeric code, USB path, log and camera release OK')
 
 

@@ -17,7 +17,7 @@ import numpy as np
 
 from acquisition.coordinator import ScanCoordinator, State
 from acquisition.session import load_verified
-from analysis.cube_export import export_envi
+from analysis.cube_export import export_envi, read_envi_header
 from devices.asi_camera import ASICameraClient, CameraError
 from devices.monochromator import MonochromatorController, MonochromatorError, SimulationState
 from devices.ocean_hdx import OceanHDXController
@@ -72,6 +72,25 @@ def test_single_point_end_to_end():
     hdr = export_envi(session.root, tmp / "cube")
     assert "bands = 1" in hdr.read_text()
     assert (tmp / "cube" / "cube.raw").stat().st_size == 64 * 32 * 4
+    # Round trip: header metadata equals the verified manifest; data equals raw - dark.
+    h = read_envi_header(hdr)
+    cam, settings = manifest["devices"]["camera"], manifest["camera_settings"]
+    assert (h["samples"], h["lines"], h["bands"], h["data type"], h["interleave"]) == ("64", "32", "1", "4", "bsq")
+    assert h["cube version"] == "3" and h["units"] == "counts" and h["dark subtracted"] == "true"
+    assert h["wavelength"] == ["500"] and h["band names"] == ["forward 500 nm"] and h["reported wavelength"] == ["500"]
+    assert h["sensor type"] == cam["model"] and h["camera serial"] == cam["serial"] == "SIM0000"
+    assert (int(h["exposure us"]), int(h["gain"]), int(h["offset"]), int(h["binning"])) == (
+        settings["exposure_us"], settings["gain"], settings["offset"], settings["bin"])
+    assert [int(v) for v in h["camera roi"]] == settings["roi"] and h["camera format"] == "RAW16"
+    assert int(h["adc bit depth"]) == cam["bit_depth"] and int(h["raw16 saturation"]) == cam["max_intensity"]
+    info = json.loads((tmp / "cube" / "cube.json").read_text())
+    assert info["cube_version"] == "3" and h["manifest sha256"] == info["manifest_sha256"]
+    assert info["camera"] == cam
+    from analysis.cube_export import _text
+    assert _text("run {a}\nb") == "run (a) b"  # braces/newlines would break the header syntax
+    dark = np.load(session.root / manifest["references"]["camera_dark"]["file"]).astype(np.float32)
+    cube = np.fromfile(tmp / "cube" / "cube.raw", dtype="<f4").reshape(1, 32, 64)
+    assert np.array_equal(cube[0], frame.astype(np.float32) - dark)
     print("single point OK")
 
 
@@ -291,6 +310,8 @@ def test_white_reference_and_temperature():
     assert .37 < np.mean(values) < .43
     info=json.loads((tmp/'cube'/'cube.json').read_text())
     assert info['units']=='relative reflectance' and info['white_manifest_sha256']
+    h=read_envi_header(tmp/'cube'/'cube.hdr')
+    assert h['units']=='relative reflectance' and h['white session']==white.name
     m=json.loads((sample/'manifest.json').read_text())
     m['points'][0]['camera']['temperature_c']=30
     (sample/'manifest.json').write_text(json.dumps(m))
@@ -499,6 +520,8 @@ def test_camera_only_scan_without_hdx():
         assert len(good) == n and not problems, problems
         hdr = export_envi(session.root, tmp / "envi")
         assert f"bands = {bands}" in hdr.read_text()
+        h = read_envi_header(hdr)
+        assert len(h["wavelength"]) == len(h["band names"]) == len(h["reported wavelength"]) == bands
     print("camera-only scans without HDX (1 point, 500-520 fwd+bwd) and ENVI OK")
 
 

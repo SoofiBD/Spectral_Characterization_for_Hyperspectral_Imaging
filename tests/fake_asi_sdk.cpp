@@ -9,7 +9,9 @@
 #include <fstream>
 static int width=64, height=32, binning=1, x=0, y=0;
 static ASI_IMG_TYPE format=ASI_IMG_RAW16;
-static std::map<ASI_CONTROL_TYPE,long> controls{{ASI_EXPOSURE,2000},{ASI_GAIN,100},{ASI_OFFSET,50},{ASI_TEMPERATURE,215}};
+static std::map<ASI_CONTROL_TYPE,long> controls{{ASI_EXPOSURE,2000},{ASI_GAIN,100},{ASI_OFFSET,50},{ASI_TEMPERATURE,215},
+ {ASI_BANDWIDTHOVERLOAD,40},{ASI_GAMMA,50},{ASI_HIGH_SPEED_MODE,0},{ASI_FLIP,0},{ASI_HARDWARE_BIN,0},{ASI_MONO_BIN,0},
+ {ASI_COOLER_ON,0},{ASI_COOLER_POWER_PERC,0},{ASI_TARGET_TEMP,0}};
 static std::chrono::steady_clock::time_point started;
 static bool active=false;
 static bool removed=false;  // FAKE_ASI_REMOVE_AFTER=<n>: the camera leaves the USB bus at exposure n+1
@@ -38,12 +40,28 @@ ASI_ERROR_CODE ASICloseCamera(int){
  if(const char* p=std::getenv("FAKE_ASI_CLOSE_MARKER")){std::ofstream f(p);f<<"closed";}
  return ASI_SUCCESS;
 }
-ASI_ERROR_CODE ASIGetNumOfControls(int,int* n){*n=0;return ASI_SUCCESS;}
-ASI_ERROR_CODE ASIGetControlCaps(int,int,ASI_CONTROL_CAPS*){return ASI_ERROR_INVALID_INDEX;}
-ASI_ERROR_CODE ASIGetControlValue(int,ASI_CONTROL_TYPE t,long* v,ASI_BOOL* a){*v=controls[t];*a=ASI_FALSE;return ASI_SUCCESS;}
+// Control caps: a cooled mono camera without fan/anti-dew controls. FAKE_ASI_NO_BANDWIDTH drops bandwidth.
+static const ASI_CONTROL_TYPE caps_list[]={ASI_EXPOSURE,ASI_GAIN,ASI_OFFSET,ASI_TEMPERATURE,ASI_BANDWIDTHOVERLOAD,
+ ASI_GAMMA,ASI_HIGH_SPEED_MODE,ASI_FLIP,ASI_HARDWARE_BIN,ASI_MONO_BIN,ASI_COOLER_ON,ASI_COOLER_POWER_PERC,
+ ASI_TARGET_TEMP};
+static int caps_count(){return sizeof(caps_list)/sizeof(caps_list[0])-(std::getenv("FAKE_ASI_NO_BANDWIDTH")?1:0);}
+ASI_ERROR_CODE ASIGetNumOfControls(int,int* n){*n=caps_count();return ASI_SUCCESS;}
+ASI_ERROR_CODE ASIGetControlCaps(int,int i,ASI_CONTROL_CAPS* c){
+ if(i<0||i>=caps_count())return ASI_ERROR_INVALID_INDEX;
+ std::memset(c,0,sizeof(*c));
+ int k=i;if(std::getenv("FAKE_ASI_NO_BANDWIDTH")&&k>=4)++k;  // skip the bandwidth entry
+ c->ControlType=caps_list[k];std::strcpy(c->Name,"fake");c->IsWritable=ASI_TRUE;return ASI_SUCCESS;
+}
+// FAKE_ASI_NO_BANDWIDTH: the camera has no bandwidth control (read must report null, not fail).
+ASI_ERROR_CODE ASIGetControlValue(int,ASI_CONTROL_TYPE t,long* v,ASI_BOOL* a){
+ if(t==ASI_BANDWIDTHOVERLOAD&&std::getenv("FAKE_ASI_NO_BANDWIDTH"))return ASI_ERROR_INVALID_CONTROL_TYPE;
+ *v=controls[t];*a=ASI_FALSE;return ASI_SUCCESS;
+}
 ASI_ERROR_CODE ASISetControlValue(int,ASI_CONTROL_TYPE t,long v,ASI_BOOL){
  if(const char* e=std::getenv("FAKE_ASI_REJECT_CONTROL"))
   if(t==static_cast<ASI_CONTROL_TYPE>(std::atoi(e)))return ASI_ERROR_GENERAL_ERROR;
+ // The daemon sets only exposure/gain/offset; any other set (bandwidth, cooler, flip, ...) fails the test.
+ if(t!=ASI_EXPOSURE&&t!=ASI_GAIN&&t!=ASI_OFFSET)return ASI_ERROR_GENERAL_ERROR;
  controls[t]=v;return ASI_SUCCESS;
 }
 ASI_ERROR_CODE ASISetROIFormat(int,int w,int h,int b,ASI_IMG_TYPE t){

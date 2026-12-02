@@ -1,9 +1,11 @@
 // asi_camd: headless ZWO ASI camera process driven by the Python scan coordinator.
 //
 // Line protocol on stdin/stdout (one request, one reply):
-//   startup                                   -> READY {json camera info} | ERROR <msg> (then exit)
+//   startup                                   -> READY {json camera info, incl. USB3 camera/host}
+//                                                | ERROR <msg> (then exit)
 //   CONFIG <exp_us> <gain> <offset> <bin> <x> <y> <w> <h>
 //                                             -> OK {json applied settings}   (w/h = 0: full frame)
+//                                                "controls": read-only SDK values (never set here)
 //   EXPOSE <path>                             -> OK {json frame info}         (RAW16 written as .npy)
 //   QUIT                                      -> exits
 // Any failure replies "ERROR <msg>"; a failed CONFIG/EXPOSE after which the SDK enumerates no
@@ -13,6 +15,7 @@
 
 #include "camera.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -27,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -98,6 +102,47 @@ void writeNpy(const std::string& path, const std::vector<std::uint8_t>& data, in
   if (synced != 0) throw std::runtime_error("cannot sync frame directory");
 }
 
+// Read-only telemetry for provenance and USB diagnosis. Only getControl is called: this process never
+// sets these controls (e.g. no automatic bandwidth change). null = not listed in the camera's control
+// caps (unsupported) or unreadable.
+std::string readOnlyControls(const mc::Camera& cam) {
+  static const std::pair<const char*, ASI_CONTROL_TYPE> kControls[] = {
+      {"bandwidth_overload", ASI_BANDWIDTHOVERLOAD},
+      {"gamma", ASI_GAMMA},
+      {"high_speed_mode", ASI_HIGH_SPEED_MODE},
+      {"flip", ASI_FLIP},
+      {"hardware_bin", ASI_HARDWARE_BIN},
+      {"mono_bin", ASI_MONO_BIN},
+      {"cooler_on", ASI_COOLER_ON},
+      {"cooler_power_perc", ASI_COOLER_POWER_PERC},
+      {"target_temp_c", ASI_TARGET_TEMP},
+      {"fan_on", ASI_FAN_ON},
+      {"anti_dew_heater", ASI_ANTI_DEW_HEATER},
+  };
+  const auto& caps = cam.controls();
+  std::ostringstream o;
+  o << "{";
+  bool first = true;
+  for (const auto& [name, type] : kControls) {
+    o << (first ? "" : ", ") << "\"" << name << "\": ";
+    first = false;
+    const bool listed = std::any_of(caps.begin(), caps.end(),
+                                    [type = type](const mc::ControlDescriptor& d) { return d.type == type; });
+    if (!listed) {
+      o << "null";
+      continue;
+    }
+    try {
+      const mc::ControlValue v = cam.getControl(type);
+      o << "{\"value\": " << v.value << ", \"auto\": " << (v.isAuto ? "true" : "false") << "}";
+    } catch (const mc::AsiError&) {
+      o << "null";
+    }
+  }
+  o << "}";
+  return o.str();
+}
+
 std::string configure(mc::Camera& cam, std::istringstream& args) {
   long expUs, gain, offset;
   int bin, x, y, w, h;
@@ -132,7 +177,7 @@ std::string configure(mc::Camera& cam, std::istringstream& args) {
     << ", \"offset\": " << cam.getControl(ASI_OFFSET).value << ", \"bin\": " << r.bin
     << ", \"roi\": [" << p.x << ", " << p.y << ", " << r.width << ", " << r.height << "]"
     << ", \"format\": \"" << mc::Camera::imageTypeName(r.imageType) << "\""
-    << ", \"temperature_c\": " << tempJson(cam) << "}";
+    << ", \"temperature_c\": " << tempJson(cam) << ", \"controls\": " << readOnlyControls(cam) << "}";
   return o.str();
 }
 
@@ -233,13 +278,15 @@ int main(int argc, char** argv) {
   }
   const unsigned rawMaximum = ((1u << info.BitDepth) - 1u) << (16 - info.BitDepth);
   std::ostringstream ready;
-  ready << "{\"protocol_version\": 2, \"model\": \"" << jsonEscape(info.Name) << "\", \"serial\": \""
+  ready << "{\"protocol_version\": 3, \"model\": \"" << jsonEscape(info.Name) << "\", \"serial\": \""
         << jsonEscape(cam->serialNumber().value_or("")) << "\", \"sdk\": \""
         << jsonEscape(mc::CameraManager::sdkVersion()) << "\", \"max_width\": " << info.MaxWidth
         << ", \"max_height\": " << info.MaxHeight << ", \"bit_depth\": " << info.BitDepth
         << ", \"max_intensity\": " << rawMaximum
         << ", \"raw16_alignment\": \"msb\""
-        << ", \"pixel_um\": " << info.PixelSize << "}";
+        << ", \"pixel_um\": " << info.PixelSize
+        << ", \"usb3_camera\": " << (info.IsUSB3Camera == ASI_TRUE ? "true" : "false")
+        << ", \"usb3_host\": " << (info.IsUSB3Host == ASI_TRUE ? "true" : "false") << "}";
   reply("READY " + ready.str());
 
   std::string line;

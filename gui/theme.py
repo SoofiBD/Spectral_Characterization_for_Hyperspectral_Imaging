@@ -85,6 +85,7 @@ QLabel#statusIdle { color:#8b949e; font-weight:600; }
 QLabel#bigReadout { font-family:Menlo, Consolas, monospace; font-size:30px; font-weight:600; color:#58a6ff; }
 QLabel#readout, QLabel#summary { font-family:Menlo, Consolas, monospace; }
 QLabel#hint { color:#8b949e; font-size:12px; font-weight:400; }
+QLabel#hint[state="warn"] { color:#d29922; }
 QLabel#metric { font-family:Menlo, Consolas, monospace; background:#161b22; border:1px solid #262c36;
   border-radius:7px; padding:5px 10px; }
 QLabel#metric[state="warn"] { color:#f85149; border-color:#da3633; }

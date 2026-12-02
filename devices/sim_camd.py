@@ -10,6 +10,11 @@ import time
 import numpy as np
 
 MAX_W, MAX_H = 3008, 3008  # ASI533MM Pro sensor
+# Read-only control telemetry as asi_camd reports it (None = control not offered by the camera).
+SIM_CONTROLS = {name: (None if value is None else {"value": value, "auto": False}) for name, value in (
+    ("bandwidth_overload", 40), ("gamma", 50), ("high_speed_mode", 0), ("flip", 0), ("hardware_bin", 0),
+    ("mono_bin", 0), ("cooler_on", 0), ("cooler_power_perc", 0), ("target_temp_c", 0), ("fan_on", None),
+    ("anti_dew_heater", None))}
 aborted = False
 exposing = False
 
@@ -33,9 +38,11 @@ def main():
     rng = np.random.default_rng()
     cfg = None
     scene = (500.0, False, False)
-    reply("READY " + json.dumps({"protocol_version": 2, "model": "ZWO ASI533MM Pro (simulated)", "serial": "SIM0000",
+    usb2_host = bool(os.environ.get("SIM_CAMD_USB2_HOST"))  # tests: USB3 camera on a USB2 path
+    reply("READY " + json.dumps({"protocol_version": 3, "model": "ZWO ASI533MM Pro (simulated)", "serial": "SIM0000",
                                  "sdk": "sim", "max_width": MAX_W, "max_height": MAX_H,
-                                 "bit_depth": 14, "max_intensity": 65532, "raw16_alignment": "msb", "pixel_um": 3.76}))
+                                 "bit_depth": 14, "max_intensity": 65532, "raw16_alignment": "msb", "pixel_um": 3.76,
+                                 "usb3_camera": True, "usb3_host": not usb2_host}))
     for line in sys.stdin:
         cmd, _, rest = line.strip().partition(" ")
         try:
@@ -54,7 +61,8 @@ def main():
                 if w % 8 or h % 2 or x + w > MAX_W // binning or y + h > MAX_H // binning:
                     raise ValueError("ROI outside sensor or not aligned")
                 cfg = {"exposure_us": exp, "gain": gain, "offset": offset, "bin": binning,
-                       "roi": [x, y, w, h], "format": "RAW16", "temperature_c": 21.5}
+                       "roi": [x, y, w, h], "format": "RAW16", "temperature_c": 21.5,
+                       "controls": SIM_CONTROLS}
                 reply("OK " + json.dumps(cfg))
             elif cmd == "EXPOSE":
                 if cfg is None:

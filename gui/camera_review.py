@@ -153,6 +153,10 @@ class CameraReview(QDialog):
         layout.addLayout(controls)
         self.frame_lbl = QLabel()
         layout.addWidget(self.frame_lbl)
+        self.pixel_lbl = QLabel("Move the pointer over the image to read a pixel (full-resolution raw values); "
+                                "click to plot that pixel's spectrum (grey dashed).")
+        self.pixel_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.pixel_lbl)
 
         self.image_plot = pg.PlotWidget()
         self.image_plot.setAspectLocked(True)
@@ -171,6 +175,10 @@ class CameraReview(QDialog):
             roi.sigRegionChangeFinished.connect(self.update_curves)
             self.rois.append(roi)
         layout.addWidget(self.image_plot, 3)
+        self.image_plot.scene().sigMouseMoved.connect(self._mouse_moved)
+        self.image_plot.scene().sigMouseClicked.connect(self._mouse_clicked)
+        self.pixel: tuple[int, int] | None = None  # full-resolution pixel whose spectrum is plotted
+        self.pixel_rows: list[dict] = []
         self.signal_plot = pg.PlotWidget(title="A (blue) and B (orange): mean ± s.e.   ○ forward  △ backward")
         self.signal_plot.setLabel("bottom", "Set wavelength (nm)")
         self.ratio_plot = pg.PlotWidget(title="A / B   (red symbol: flagged point)")
@@ -211,6 +219,41 @@ class CameraReview(QDialog):
             + (f"  (reported {reported:g} nm)" if reported is not None else "")
             + f"   T {cam.get('temperature_c')} °C   saturated px in frame: {cam.get('saturated_pixels')}"
             + f"   common display scale 0–{self.levels[1]:.0f} counts")
+
+    def _mouse_moved(self, pos):
+        point = self.image_plot.getViewBox().mapSceneToView(pos)
+        self.read_pixel(point.x(), point.y())
+
+    def _mouse_clicked(self, event):
+        point = self.image_plot.getViewBox().mapSceneToView(event.scenePos())
+        self.select_pixel(point.x(), point.y())
+
+    def select_pixel(self, xd: float, yd: float) -> list[dict]:
+        """Plot the spectrum of the stored pixel shown at display position (xd, yd)."""
+        x, y = int(xd) * self.SCALE, int(yd) * self.SCALE
+        h, w = self.run.shape
+        if xd < 0 or yd < 0 or x >= w or y >= h:
+            return []
+        self.pixel = (x, y)
+        self.update_curves()
+        return self.pixel_rows
+
+    def read_pixel(self, xd: float, yd: float) -> str | None:
+        """Readout of the stored pixel shown at display position (xd, yd): the displayed sample is
+        frame[y*SCALE, x*SCALE], so the values match the image. Raw files are only read."""
+        index = self.choice.currentIndex()
+        if xd < 0 or yd < 0 or not 0 <= index < len(self.run.frames):
+            return None
+        x, y = int(xd) * self.SCALE, int(yd) * self.SCALE
+        h, w = self.run.shape
+        if x >= w or y >= h:
+            return None
+        raw, dark = int(self.run.frames[index][y, x]), int(self.run.dark[y, x])
+        saturated = self.run.max_intensity is not None and raw >= self.run.max_intensity
+        text = (f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}: "
+                f"raw {raw}, dark {dark}, signal {raw - dark}" + ("  SATURATED" if saturated else ""))
+        self.pixel_lbl.setText(text)
+        return text
 
     def roi_box(self, roi) -> ra.Box:
         x, y = roi.pos()
@@ -265,6 +308,7 @@ class CameraReview(QDialog):
                 ok = np.isfinite(y) & np.isfinite(err)
                 if ok.any():
                     plot.addItem(pg.ErrorBarItem(x=nm[ok], y=y[ok], height=2 * err[ok], pen=pg.mkPen(color)))
+        self._draw_pixel_spectrum(white)
         pairs = ra.forward_backward(self.rows, r)
         s = ra.summary(self.rows, pairs, r)
 
@@ -281,6 +325,28 @@ class CameraReview(QDialog):
         if flagged:
             text.append("Flags: " + " | ".join(flagged[:6]) + (" …" if len(flagged) > 6 else ""))
         self.warning.setText("\n".join(text))
+
+    def _draw_pixel_spectrum(self, white: bool):
+        self.pixel_rows = []
+        if self.pixel is None:
+            return
+        try:
+            self.pixel_rows = ra.pixel_spectrum(self.run, *self.pixel, self.white if white else None)
+        except ValueError as exc:
+            self.pixel_lbl.setText(f"Pixel spectrum unavailable: {exc}")
+            return
+        key = "reflectance" if white else "signal"
+        for direction, symbol in (("forward", "o"), ("backward", "t")):
+            subset = sorted((r for r in self.pixel_rows if r["direction"] == direction), key=lambda r: r["target_nm"])
+            if subset:
+                self.signal_plot.plot([r["target_nm"] for r in subset], [r[key] for r in subset],
+                                      pen=pg.mkPen("#9e9e9e", width=1, style=Qt.DashLine), symbol=symbol,
+                                      symbolSize=5, symbolBrush=["#ff4d4d" if r["saturated"] else "#9e9e9e"
+                                                                  for r in subset], connect="finite")
+        x, y = self.pixel
+        self.signal_plot.setTitle("A (blue) and B (orange): mean ± s.e.   pixel "
+                                  f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}"
+                                  " (grey, red = saturated)   ○ forward  △ backward")
 
     def load_roi(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load ROI preset or roi.json", str(self.root.parent),

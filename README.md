@@ -103,6 +103,7 @@ reference workflow still need lab validation. See [validation limits](docs/VALID
 - [Detailed usage, file format, serial commands and camera build](docs/USAGE.md)
 - [Supported drivers and extension contracts](docs/DRIVERS.md)
 - [Validation, references, recovery and operational limits](docs/VALIDATION.md)
+- [Legacy ImGui features: analysis and measurement plan](docs/LEGACY_FEATURE_PLAN.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 The project has no project-wide license file yet. Third-party components retain their own notices.

@@ -6,8 +6,40 @@ from pathlib import Path
 import numpy as np
 from acquisition.session import load_verified, utc_now
 
-CUBE_VERSION = "2"
+CUBE_VERSION = "3"  # 3: ENVI header carries band names, camera identity/settings and provenance
 SETTING_KEYS = ("exposure_us", "gain", "offset", "bin", "roi", "format")
+
+
+def _text(value) -> str:
+    """ENVI header value: no braces or line breaks (they delimit header fields)."""
+    return " ".join(str(value).replace("{", "(").replace("}", ")").split())
+
+
+def read_envi_header(path: Path) -> dict:
+    """Parse an ENVI header into {key: str | list[str]}; brace values may span lines."""
+    lines = Path(path).read_text().splitlines()
+    if not lines or lines[0].strip() != "ENVI":
+        raise ValueError(f"{path} is not an ENVI header")
+    out, pending = {}, None
+    for line in lines[1:]:
+        if pending is not None:
+            key, text = pending
+            text += " " + line
+        elif "=" in line:
+            key, _, text = line.partition("=")
+            key, text = key.strip(), text.strip()
+        else:
+            continue
+        if text.startswith("{") and "}" not in text:
+            pending = (key, text)
+            continue
+        pending = None
+        if text.startswith("{"):
+            inner = text[1:text.rindex("}")]
+            out[key] = inner.strip() if key == "description" else [v.strip() for v in inner.split(",")]
+        else:
+            out[key] = text
+    return out
 
 
 def _settings(value):
@@ -110,20 +142,49 @@ def export_envi(session_dir: Path, out_dir: Path, direction: str = "forward",
         temporary.unlink(missing_ok=True)
         raise
     h, w = shape
-    wavelengths = ", ".join(f"{p['target_nm']:g}" for p in points)
+    camera = manifest["devices"].get("camera", {})
+    settings = manifest["camera_settings"]
+    units = "relative reflectance" if wm else "counts"
+    dark = "camera_dark" in manifest["references"]
+
+    def nm(value):
+        return "nan" if value is None else f"{value:g}"
+    fields = {  # header metadata is copied from the verified manifest (see cube.json for full records)
+        "wavelength": "{" + ", ".join(nm(p["target_nm"]) for p in points) + "}",
+        "band names": "{" + ", ".join(f"{direction} {nm(p['target_nm'])} nm" for p in points) + "}",
+        "sensor type": _text(camera.get("model", "unknown")),
+        "cube version": CUBE_VERSION,
+        "units": units,
+        "direction": direction,
+        "dark subtracted": str(dark).lower(),
+        "white session": _text(white_session.name) if wm else "none",
+        "camera serial": _text(camera.get("serial") or "unknown"),
+        "camera sdk": _text(camera.get("sdk", "unknown")),
+        "camera simulated": str(bool(camera.get("simulated"))).lower(),
+        "exposure us": settings["exposure_us"],
+        "gain": settings["gain"],
+        "offset": settings["offset"],
+        "binning": settings["bin"],
+        "camera roi": "{" + ", ".join(str(v) for v in settings["roi"]) + "}",
+        "camera format": _text(settings["format"]),
+        "adc bit depth": camera.get("bit_depth", "unknown"),
+        "raw16 saturation": camera.get("max_intensity", "unknown"),
+        "reported wavelength": "{" + ", ".join(nm(p.get("reported_nm")) for p in points) + "}",
+        "manifest sha256": hashlib.sha256((session_dir / "manifest.json").read_bytes()).hexdigest(),
+    }
     (out_dir / "cube.hdr").write_text(
-        "ENVI\n" + f"description = {{spectral cube v{CUBE_VERSION} from {session_dir.name}}}\n"
+        "ENVI\n" + f"description = {{spectral cube v{CUBE_VERSION} from {_text(session_dir.name)}}}\n"
         f"samples = {w}\nlines = {h}\nbands = {len(points)}\nheader offset = 0\n"
         "file type = ENVI Standard\ndata type = 4\ninterleave = bsq\nbyte order = 0\n"
-        f"wavelength units = Nanometers\nwavelength = {{{wavelengths}}}\n")
+        "wavelength units = Nanometers\n" + "".join(f"{k} = {v}\n" for k, v in fields.items()))
     (out_dir / "cube.json").write_text(json.dumps({
         "cube_version": CUBE_VERSION, "created_utc": utc_now(), "session": str(session_dir),
         "manifest_sha256": hashlib.sha256((session_dir / "manifest.json").read_bytes()).hexdigest(),
-        "direction": direction, "dark_subtracted": "camera_dark" in manifest["references"],
+        "direction": direction, "dark_subtracted": dark, "camera": camera,
         "dark_reference": manifest["references"].get("camera_dark"),
         "white_session": str(white_session) if white_session else None,
         "white_manifest_sha256": hashlib.sha256((white_session / "manifest.json").read_bytes()).hexdigest() if wm else None,
-        "units": "relative reflectance" if wm else "counts", "invalid_white_pixels": invalid,
+        "units": units, "invalid_white_pixels": invalid,
         "temperature_tolerance_c": temperature_tolerance_c,
         "camera_settings": manifest["camera_settings"],
         "bands": [{"target_nm": p["target_nm"], "reported_nm": p["reported_nm"],

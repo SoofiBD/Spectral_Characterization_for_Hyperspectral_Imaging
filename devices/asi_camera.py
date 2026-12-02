@@ -24,6 +24,57 @@ SIM_CAMD = [sys.executable, str(Path(__file__).with_name("sim_camd.py"))]
 STARTUP_TIMEOUT_S = 15.0
 COMMAND_TIMEOUT_S = 10.0
 READOUT_MARGIN_S = 30.0  # added to the exposure time before an EXPOSE counts as hung
+PROTOCOL_VERSION = 3  # 3: READY reports usb3_camera/usb3_host; CONFIG reports read-only "controls"
+
+
+def usb_summary(info: dict, settings: dict | None = None) -> tuple[str, bool]:
+    """Human-readable USB link from the camera info (and bandwidth from applied settings), and
+    whether it is a warning: a USB3 camera on a USB2 host path (slow readout, transfer errors)."""
+    cam, host = info.get("usb3_camera"), info.get("usb3_host")
+    if cam is None or host is None:
+        text, warn = "USB link unknown", False
+    elif cam and not host:
+        text, warn = "USB3 camera on a USB2 host/port: use a direct USB3 port", True
+    else:
+        text, warn = f"USB{3 if cam else 2} camera, USB{3 if host else 2} host", False
+    bw = ((settings or {}).get("controls") or {}).get("bandwidth_overload")
+    if bw is not None:
+        text += f", bandwidth {bw['value']}%{' (auto)' if bw.get('auto') else ''} (read-only)"
+    return text, warn
+
+
+FLIP_NAMES = {0: "none", 1: "horizontal", 2: "vertical", 3: "both"}
+
+
+def controls_summary(settings: dict | None) -> tuple[str, bool]:
+    """Read-only SDK control values from a CONFIG reply, and whether one needs attention: high-speed
+    mode may change the ADC depth (saturation level) and a flip changes frame geometry."""
+    c = (settings or {}).get("controls") or {}
+    if not c:
+        return "", False
+
+    def value(name):
+        return None if c.get(name) is None else c[name]["value"]
+    parts, warn = [], False
+    if value("gamma") is not None:
+        parts.append(f"gamma {value('gamma')}")
+    for name, label in (("high_speed_mode", "high-speed"), ("hardware_bin", "hardware bin"), ("mono_bin", "mono bin")):
+        if value(name) is not None:
+            parts.append(f"{label} {'ON' if value(name) else 'off'}")
+    if value("flip") is not None:
+        parts.append(f"flip {FLIP_NAMES.get(value('flip'), value('flip'))}")
+    warn = bool(value("high_speed_mode")) or bool(value("flip"))
+    if value("cooler_on") is not None:
+        cooler = "cooler ON" if value("cooler_on") else "cooler off"
+        if value("cooler_on") and value("target_temp_c") is not None:
+            cooler += f" → {value('target_temp_c')} °C"
+        if value("cooler_power_perc") is not None:
+            cooler += f", {value('cooler_power_perc')}% power"
+        parts.append(cooler)
+    for name, label in (("fan_on", "fan"), ("anti_dew_heater", "anti-dew")):
+        if value(name) is not None:
+            parts.append(f"{label} {'ON' if value(name) else 'off'}")
+    return "SDK (read-only): " + ", ".join(parts), warn
 
 
 class CameraError(Exception):
@@ -57,7 +108,7 @@ class ASICameraClient:
         threading.Thread(target=self._read_stdout, daemon=True).start()
         try:
             self.info = self._reply("READY", STARTUP_TIMEOUT_S)
-            if self.info.get("protocol_version") != 2:
+            if self.info.get("protocol_version") != PROTOCOL_VERSION:
                 raise CameraError("Camera daemon protocol is outdated; rebuild asi_camd")
             if not simulate:
                 self.info["driver_sha256"] = hashlib.sha256(CAMD_EXE.read_bytes()).hexdigest()
