@@ -51,22 +51,26 @@ python main.py --simulate   # start with simulated devices
 You can also switch **Sim** (Simulation Mode) at the bottom of the navigation rail. The change takes
 effect on the next connect.
 
-The left navigation rail opens the Camera, Monochromator (Mono), HSI Scan (Scan) and HDX pages. The dot on
+The left navigation rail opens the Camera, Monochromator (Mono), HSI Scan (Scan) and HDX pages, plus the
+**Guide** page (shown on the first start): a step-by-step checklist of a measurement session that turns green as
+devices connect, short explanations of the terms used in the app, and the shortcut list. Most controls also
+explain themselves in a tooltip. The wavelength ruler in the page header shows the visible band, the planned scan
+range (bracket) and the position the monochromator last reported (white marker). The dot on
 each icon and the badge in the page header show the device state (grey: not connected, amber: simulated,
 green: real hardware); during a scan the Scan badge shows progress. **Log** shows or hides the event log
-and **Help** lists the shortcuts. Spin-box values, channel choices, window layout and the last tab are stored with
+and **?** (top right, F1) opens the Guide. Spin-box values, channel choices, window layout and the last tab are stored with
 `QSettings` and restored at the next start. The white-reference flag, SET/RESET values and
 dark subtraction must be set again for each session.
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+1 … Ctrl+4 | Camera / Monochromator / HSI Scan / HDX page |
+| Ctrl+1 … Ctrl+5 | Camera / Monochromator / HSI Scan / HDX / Guide page |
 | F5 | Camera: start / stop live view |
 | Ctrl+S | Camera: save the next raw frame |
 | Ctrl+Return | HSI Scan: start the scan (same checks and confirmations as the button) |
 | Ctrl+O | Open a recorded run |
 | Ctrl+L | Show / hide the event log |
-| F1 | Shortcut list |
+| F1 | Guide (workflow, terms, shortcuts) |
 
 During live view, exposure, gain, offset and binning changes are applied before the next frame without clicking **Apply
 Settings**. The HSI Scan tab shows a readiness checklist, the camera settings the scan will use, the last
@@ -249,6 +253,7 @@ main.py                       entry point
 devices/monochromator.py      MonochromatorController + simulated serial device
 devices/ocean_hdx.py          OceanHDXController (seabreeze) + simulated HDX
 gui/main_window.py            main window, toolbar, event log, theme
+gui/guide.py                  Guide page, header wavelength ruler, control tooltips
 gui/monochromator_panel.py    serial control UI
 gui/camera_panel.py           camera UI: connect, live RAW16 view, settings, raw frame recording
 gui/hdx_panel.py              optional HDX spectrometer UI + live plot

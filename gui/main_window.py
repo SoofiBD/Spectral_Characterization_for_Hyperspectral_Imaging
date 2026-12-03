@@ -16,6 +16,7 @@ from devices.ocean_hdx import OceanHDXController
 from devices.asi_camera import ASICameraClient
 from gui.camera_panel import CameraPanel
 from gui.characterization_panel import CharacterizationPanel
+from gui.guide import GuidePanel, SpectrumRuler, apply_tooltips
 from gui.hdx_panel import HDXPanel
 from gui.monochromator_panel import MonochromatorPanel
 from gui.theme import STATE_COLORS, STYLE, apply_plot_defaults, icon
@@ -29,15 +30,18 @@ PAGES = [("camera", "Camera", "camera", "Camera",
          ("scan", "Scan", "scan", "HSI Scan",
           "Wavelength scan with the camera and the optional HDX; results and exports."),
          ("hdx", "HDX", "hdx", "HDX Spectrometer (optional)",
-          "Stationary spectra for testing and comparison.")]
+          "Stationary spectra for testing and comparison."),
+         ("guide", "Guide", "guide", "Getting started",
+          "The measurement workflow step by step, the terms used in this app and the shortcuts.")]
+GUIDE_INDEX = len(PAGES) - 1
 
-SHORTCUTS = [("Ctrl+1 … Ctrl+4", "Camera / Monochromator / HSI Scan / HDX page"),
+SHORTCUTS = [("Ctrl+1 … Ctrl+5", "Camera / Monochromator / HSI Scan / HDX / Guide page"),
              ("F5", "Camera: start / stop live view"),
              ("Ctrl+S", "Camera: save the next raw frame"),
              ("Ctrl+Return", "HSI Scan: start scan"),
              ("Ctrl+O", "Open a recorded run"),
              ("Ctrl+L", "Show / hide the event log"),
-             ("F1", "This list")]
+             ("F1", "Open this guide")]
 
 # Remembered between sessions. Left out on purpose: the white-reference flag (would mislabel the next
 # scan), SET/RESET values (they declare or move the position) and dark subtraction (device state).
@@ -81,7 +85,11 @@ class MainWindow(QMainWindow):
         self.char_panel.camera_panel = self.camera_panel
         # Live camera preview is handed over by the scan itself (it waits for the last exposure).
         self.char_panel.can_start = lambda: not self._device_io_busy()
-        panels = {"camera": self.camera_panel, "mono": self.mono_panel, "scan": self.char_panel, "hdx": self.hdx_panel}
+        self.guide_panel = GuidePanel(lambda key: self.tabs.setCurrentWidget(panels[key]), SHORTCUTS)
+        panels = {"camera": self.camera_panel, "mono": self.mono_panel, "scan": self.char_panel, "hdx": self.hdx_panel,
+                  "guide": self.guide_panel}
+        for p in (self.camera_panel, self.mono_panel, self.char_panel, self.hdx_panel):
+            apply_tooltips(p)
         self.char_panel.show_tab = lambda name: self.tabs.setCurrentWidget(panels[name])
 
         self.tabs = QStackedWidget()  # pages, switched by the navigation rail
@@ -101,10 +109,18 @@ class MainWindow(QMainWindow):
         titles.setSpacing(2)
         titles.addWidget(self.page_title)
         titles.addWidget(self.page_sub)
+        self.ruler = SpectrumRuler()
+        self.ruler.setMaximumWidth(520)
+        help_btn = QToolButton(text="?", objectName="headerHelp", cursor=Qt.PointingHandCursor)
+        help_btn.setToolTip("Open the guide (F1)")
+        help_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(GUIDE_INDEX))
         hl = QHBoxLayout(header)
         hl.setContentsMargins(4, 6, 4, 10)
+        hl.setSpacing(16)
         hl.addLayout(titles, 1)
+        hl.addWidget(self.ruler, 1, Qt.AlignVCenter)
         hl.addWidget(self.page_pill, 0, Qt.AlignVCenter)
+        hl.addWidget(help_btn, 0, Qt.AlignVCenter)
 
         content = QWidget()
         cl = QVBoxLayout(content)
@@ -148,6 +164,9 @@ class MainWindow(QMainWindow):
         self.char_panel.progress_text.connect(lambda _: self._update_indicators())
         # Bound method (not a lambda): traffic is emitted from worker threads and must queue to the GUI thread.
         self.mono_panel.traffic.connect(self.char_panel.update_readiness)  # refresh the reported position
+        self.mono_panel.traffic.connect(self._update_guide)
+        for spin in (self.char_panel.start_spin, self.char_panel.stop_spin):
+            spin.valueChanged.connect(self._update_guide)
 
         self._restore_settings()
         self._on_page(self.tabs.currentIndex())
@@ -157,15 +176,19 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("sidebar")
-        bar.setFixedWidth(84)
+        bar.setFixedWidth(88)
         lay = QVBoxLayout(bar)
-        lay.setContentsMargins(8, 10, 8, 10)
+        lay.setContentsMargins(0, 10, 0, 10)
         lay.setSpacing(4)
         brand = QLabel("HSI")
         brand.setObjectName("brand")
         brand.setAlignment(Qt.AlignCenter)
         lay.addWidget(brand)
-        lay.addSpacing(8)
+        brand_sub = QLabel("Spectral\nbench")
+        brand_sub.setObjectName("brandSub")
+        brand_sub.setAlignment(Qt.AlignCenter)
+        lay.addWidget(brand_sub)
+        lay.addSpacing(10)
         group = QActionGroup(self)
         self.nav: list[QToolButton] = []
         for i, (key, label, ic, title, sub) in enumerate(PAGES):
@@ -173,9 +196,14 @@ class MainWindow(QMainWindow):
             action.setToolTip(f"{title} (Ctrl+{i + 1})")
             action.triggered.connect(lambda _=False, i=i: self.tabs.setCurrentIndex(i))
             group.addAction(action)
+            if key == "guide":  # reference page, set apart from the device pages
+                rule = QFrame(objectName="railRule")
+                lay.addSpacing(4)
+                lay.addWidget(rule)
+                lay.addSpacing(4)
             lay.addWidget(self._rail_button(action))
         lay.addStretch(1)
-        self._rail = lay  # Log and Help are added once their actions exist (_build_menus)
+        self._rail = lay  # Log is added once their actions exist (_build_menus)
         self.sim_action.setIcon(icon("sim"))
         sim_btn = self._rail_button(self.sim_action)
         sim_btn.setObjectName("simToggle")
@@ -187,10 +215,10 @@ class MainWindow(QMainWindow):
         b.setDefaultAction(action)
         b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         b.setIconSize(QSize(22, 22))
-        b.setFixedWidth(68)
+        b.setFixedWidth(76)
         b.setCursor(Qt.PointingHandCursor)
-        b.setFocusPolicy(Qt.NoFocus)  # keyboard: Ctrl+1…4, Ctrl+L, F1
-        if action.actionGroup() is not None:  # page buttons (not Sim / Log / Help)
+        b.setFocusPolicy(Qt.NoFocus)  # keyboard: Ctrl+1…5, Ctrl+L, F1
+        if action.actionGroup() is not None:  # page buttons (not Sim / Log)
             self.nav.append(b)
         return b
 
@@ -226,20 +254,16 @@ class MainWindow(QMainWindow):
         log_action.setIcon(icon("log"))
         log_action.setIconText("Log")
         view.addAction(log_action)
-        self._rail.addWidget(self._rail_button(log_action))
+        log_btn = self._rail_button(log_action)
+        log_btn.setObjectName("railToggle")  # a panel toggle, not a page: no selection bar
+        self._rail.addWidget(log_btn)
         view.addAction(self.sim_action)
 
         help_menu = self.menuBar().addMenu("&Help")
-        keys = help_menu.addAction("Keyboard Shortcuts", self._show_shortcuts)
-        keys.setShortcut(QKeySequence.HelpContents)
-        keys.setIcon(icon("help"))
-        keys.setIconText("Help")
-        keys.setToolTip("Keyboard shortcuts (F1)")
-        self._rail.addWidget(self._rail_button(keys))
-
-    def _show_shortcuts(self):
-        rows = "".join(f"<tr><td style='padding:2px 16px 2px 0'><b>{k}</b></td><td>{v}</td></tr>" for k, v in SHORTCUTS)
-        QMessageBox.information(self, "Keyboard shortcuts", f"<table>{rows}</table>")
+        guide = help_menu.addAction("Guide and Shortcuts", lambda: self.tabs.setCurrentIndex(GUIDE_INDEX))
+        guide.setShortcut(QKeySequence.HelpContents)
+        help_menu.addAction("Open Usage Manual (docs/USAGE.md)", lambda: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(Path(__file__).resolve().parent.parent / "docs" / "USAGE.md"))))
 
     def _open_run(self):
         self.tabs.setCurrentWidget(self.char_panel)
@@ -272,7 +296,7 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError, OverflowError):
                 pass  # a stale or foreign value keeps the default
         try:
-            self.tabs.setCurrentIndex(int(s.value("window/tab", 0)))
+            self.tabs.setCurrentIndex(int(s.value("window/tab", GUIDE_INDEX)))  # first start: the guide
         except (TypeError, ValueError):
             pass
 
@@ -309,7 +333,9 @@ class MainWindow(QMainWindow):
                    "hdx": (self.hdx.is_simulated if self.hdx.is_connected else None,
                            self.hdx.device_info if self.hdx.is_connected else "")}
         for i, (key, label, ic, title, sub) in enumerate(PAGES):
-            if key == "scan":
+            if key == "guide":
+                state, text, tip, dot = "off", "", "Workflow, terms and shortcuts", None
+            elif key == "scan":
                 running = self.char_panel.worker is not None
                 state, text, tip = ("busy", self.scan_lbl.text() or "Scanning…", "Scan running") if running \
                     else ("off", "", "No scan running")
@@ -328,6 +354,22 @@ class MainWindow(QMainWindow):
             action.setToolTip(f"{title} (Ctrl+{i + 1})\n{tip}")
         self._update_pill()
         self.char_panel.update_readiness()
+        self._update_guide()
+
+    def _update_guide(self, *_):
+        """Refresh the header ruler and the guide checklist from the device state."""
+        pos = self.mono.position_nm if self.mono.is_connected else None
+        self.ruler.set_state(pos, (self.char_panel.start_spin.value(), self.char_panel.stop_spin.value()))
+        state = self._page_state
+        running = self.char_panel.worker is not None
+        self.guide_panel.refresh({
+            "camera": (state["camera"][0], state["camera"][1]),
+            "mono": (state["mono"][0], state["mono"][1]),
+            "position": ("ok", f"Reported {pos:.2f} nm") if pos is not None else
+                        ("off", "Not read yet" if self.mono.is_connected else ""),
+            "hdx": (state["hdx"][0], state["hdx"][1]),
+            "scan": ("busy", self.scan_lbl.text() or "Running") if running else ("off", ""),
+        })
 
     def _on_scan_running(self, running: bool):
         self._update_indicators()

@@ -144,7 +144,7 @@ class CharacterizationWorker(QThread):
 
 def draw_plots(plots: dict[str, pg.PlotWidget], df: pd.DataFrame, profiles: dict, light=False):
     """Populate the six result plots. Used for both the GUI and the PDF export."""
-    fg = "#222222" if light else "#8b949e"
+    fg = "#222222" if light else "#8f9aad"
     c1, c2, c3 = ("#1565c0", "#c62828", "#2e7d32") if light else ("#4fc3f7", "#ff8a65", "#81c784")
     for key, title, xl, yl in PLOT_DEFS:
         pw = plots[key]
@@ -327,7 +327,7 @@ class CharacterizationPanel(QWidget):
         self.cam_settings_lbl = QLabel()
         self.cam_settings_lbl.setObjectName("readout")
         self.cam_settings_lbl.setWordWrap(True)
-        cam_link = QLabel('<a href="camera" style="color:#58a6ff">Edit on the Camera tab</a>')
+        cam_link = QLabel('<a href="camera" style="color:#56c2dc">Edit on the Camera tab</a>')
         cam_link.linkActivated.connect(lambda name: self.show_tab(name))
         cf = QVBoxLayout(cam_box)
         cf.addWidget(self.cam_settings_lbl)
@@ -504,9 +504,9 @@ class CharacterizationPanel(QWidget):
     def update_readiness(self, *_):
         """Checklist of what the next scan needs; links jump to the tab that fixes a missing item."""
         def line(state, text, link=None):
-            color = {"ok": "#3fb950", "sim": "#d29922", "off": "#f85149", "idle": "#8b949e"}[state]
+            color = {"ok": "#4cc38a", "sim": "#e3a43c", "off": "#ef6461", "idle": "#8f9aad"}[state]
             mark = "●" if state in ("ok", "sim") else "○"
-            tail = f' &nbsp;<a href="{link}" style="color:#58a6ff">Connect…</a>' if link else ""
+            tail = f' &nbsp;<a href="{link}" style="color:#56c2dc">Connect…</a>' if link else ""
             return f'<span style="color:{color}">{mark}</span>&nbsp; {text}{tail}'
         def device(dev):
             return "sim" if dev.is_simulated else "ok"

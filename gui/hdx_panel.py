@@ -195,14 +195,14 @@ class HDXPanel(QWidget):
     def _update_dark_label(self):
         c = self.ctrl
         if c.dark is None:
-            text, color = "No dark — raw counts", "#d29922"
+            text, color = "No dark — raw counts", "#e3a43c"
         elif not c.dark_valid:
             text, color = (f"Invalid: taken at {c.dark_integration_ms:g} ms, "
-                           f"now {c.integration_time_ms:g} ms — retake"), "#f85149"
+                           f"now {c.integration_time_ms:g} ms — retake"), "#ef6461"
         elif not c.subtract_dark:
-            text, color = f"Valid ({c.dark_integration_ms:g} ms), not subtracted", "#d29922"
+            text, color = f"Valid ({c.dark_integration_ms:g} ms), not subtracted", "#e3a43c"
         else:
-            text, color = f"Subtracting ({c.dark_integration_ms:g} ms)", "#3fb950"
+            text, color = f"Subtracting ({c.dark_integration_ms:g} ms)", "#4cc38a"
         self.dark_lbl.setText(text)
         self.dark_lbl.setStyleSheet(f"color:{color}; font-weight:600;")
 

@@ -116,6 +116,8 @@ class MonochromatorPanel(QWidget):
         self.console = QPlainTextEdit(readOnly=True)
         self.console.setObjectName("console")
         self.console.setMaximumBlockCount(5000)
+        self.console.setPlaceholderText("After Connect, every command (>>) and reply (<<) appears here with a "
+                                        "timestamp. Errors are shown in red.")
         clear = QPushButton("Clear")
         clear.clicked.connect(self.console.clear)
         rl = QVBoxLayout(resp)
@@ -157,12 +159,12 @@ class MonochromatorPanel(QWidget):
 
     def _append(self, text: str, color: str = "#d0d7de"):
         ts = dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        self.console.appendHtml(f'<span style="color:#6e7781">{ts}</span> '
+        self.console.appendHtml(f'<span style="color:#5d687b">{ts}</span> '
                                 f'<span style="color:{color}">{text}</span>')
 
     def _on_traffic(self, direction: str, text: str):
         if direction == ">":
-            self._append(f"&gt;&gt; {text}", "#58a6ff")
+            self._append(f"&gt;&gt; {text}", "#56c2dc")
         else:
             color = "#ff7b72" if text.upper().startswith("ERROR") else "#7ee787"
             self._append(f"&lt;&lt; {text}", color)
@@ -198,7 +200,7 @@ class MonochromatorPanel(QWidget):
     def _toggle_connect(self):
         if self.ctrl.is_connected:
             self.ctrl.disconnect()
-            self._append("Disconnected", "#d29922")
+            self._append("Disconnected", "#e3a43c")
             self._update_state()
             self.connection_changed.emit(False)
             return
@@ -208,7 +210,7 @@ class MonochromatorPanel(QWidget):
         self._set_status("CONNECTING…", busy=True)
 
         def done(_):
-            self._append(f"Connected to {self.ctrl.port}", "#d29922")
+            self._append(f"Connected to {self.ctrl.port}", "#e3a43c")
             self._update_state()
             self._set_status("READY" + (" (SIM)" if self.ctrl.is_simulated else ""))
             self.connection_changed.emit(True)
