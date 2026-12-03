@@ -1,5 +1,11 @@
 # Monochromator wavelength scale: moving the fix into the Arduino firmware
 
+> **Status 2026-12-03:** the lab reports that the current firmware reaches the commanded wavelength
+> without drift, so `NM_SCALE` is now `1.0` (no software correction). Runs recorded between
+> 2026-10-16 and 2026-12-03 with this program carry `devices.monochromator.nm_scale = 0.9882` in their
+> manifest. The steps below are kept for reference; if a drift proportional to the wavelength comes
+> back, repeat the verification in step 6 before changing `NM_SCALE` again.
+
 ## Background
 
 Lab measurement on 2026-10-16 (mechanical wavelength counter vs firmware position, 0-800 nm,

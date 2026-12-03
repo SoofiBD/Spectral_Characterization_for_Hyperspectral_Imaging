@@ -38,11 +38,11 @@ MOVE_TIMEOUT_S = 600.0   # GOTO / HOME
 RESET_TIMEOUT_S = 120.0  # RESET
 SIMULATED_PORT = "SIMULATED"
 
-# Real nm per firmware nm: the grating turns only 0.9882x the commanded distance
-# (lab fit 2026-10-16, counter vs firmware 0-800 nm, residual <0.2 nm, no measurable backlash).
-# shortcut: corrects the firmware's steps/nm in software; set to 1.0 once the firmware is fixed
-# (docs/FIRMWARE_CALIBRATION.md).
-NM_SCALE = 0.9882
+# Real nm per firmware nm. 1.0 since 2026-12-03: the lab reports that the current firmware moves to
+# the commanded wavelength without drift (confirmed with the other program version in use). The
+# 2026-10-16 software fix (0.9882, docs/FIRMWARE_CALIBRATION.md) would now correct twice. The
+# conversion code stays: runs record the value used as devices.monochromator.nm_scale.
+NM_SCALE = 1.0
 
 
 class MonochromatorError(Exception):
