@@ -11,7 +11,7 @@ and ENVI cube export. Simulation works without connected instruments.
 
 ## Quick start
 
-Requires **Python 3.11+**. From the repository directory:
+Requires **Python 3.11–3.14** (seabreeze has no 3.15 wheel yet). From the repository directory:
 
 ```bash
 python3 -m venv .venv
@@ -81,6 +81,7 @@ Never run the legacy ImGui controller alongside the Python application on the sa
 python tests/test_scan.py
 QT_QPA_PLATFORM=offscreen python tests/test_scan_preflight.py
 QT_QPA_PLATFORM=offscreen python tests/test_hdx_recording.py
+python tests/test_hdx_usb.py
 QT_QPA_PLATFORM=offscreen python tests/test_gui_safety.py
 QT_QPA_PLATFORM=offscreen python tests/test_simulation.py
 QT_QPA_PLATFORM=offscreen python tests/test_camera.py

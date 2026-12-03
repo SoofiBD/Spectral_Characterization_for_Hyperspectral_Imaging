@@ -11,7 +11,6 @@ sys.path.insert(0, str(BASE))
 from acquisition.hdx_measurement import record_measurement
 from acquisition.session import load_verified, file_record
 from analysis.session_analysis import load_results
-from devices.ocean_hdx import OceanHDXController
 
 
 def wait(app, condition):
@@ -124,6 +123,7 @@ def main():
         # The run applied the existing dark (recorded), the operator setting is restored afterwards.
         assert manifest["parameters"]["dark"] == "existing dark" and "hdx_dark" in manifest["references"]
         assert "hdx_dark" in manifest["points"][0]["references"]
+        assert set(manifest["references"]["hdx_dark"]) == {"file", "bytes", "sha256", "integration_ms", "captured_utc", "n_scans", "measured_in_this_session"}  # same record as scans write
         assert not win.hdx.subtract_dark and not hp.subtract_chk.isChecked()
 
         # Open Measurement with every forward point corrupted: the backward point opens with its own spectrum.

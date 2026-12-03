@@ -80,8 +80,7 @@ class MainWindow(QMainWindow):
         self.char_panel.camera_factory = camera_factory
         self.char_panel.camera_panel = self.camera_panel
         # Live camera preview is handed over by the scan itself (it waits for the last exposure).
-        self.char_panel.can_start = lambda: not (_active_tasks or self.hdx_panel._live or
-                                                self.hdx_panel._stopping or self.mono_panel._busy)
+        self.char_panel.can_start = lambda: not self._device_io_busy()
         panels = {"camera": self.camera_panel, "mono": self.mono_panel, "scan": self.char_panel, "hdx": self.hdx_panel}
         self.char_panel.show_tab = lambda name: self.tabs.setCurrentWidget(panels[name])
 
@@ -340,9 +339,13 @@ class MainWindow(QMainWindow):
         if not running:
             self.mono_panel.update_position(self.mono.position_nm)
 
+    def _device_io_busy(self) -> bool:
+        """Manual or live device I/O in progress (used by scan start and by close)."""
+        return bool(_active_tasks or self.hdx_panel._live is not None or self.hdx_panel._stopping or
+                    self.mono_panel._busy)
+
     def closeEvent(self, event):
-        busy = (self.char_panel.worker is not None or _active_tasks or self.camera_panel.busy or
-                self.hdx_panel._live is not None or self.hdx_panel._stopping)
+        busy = self.char_panel.worker is not None or self.camera_panel.busy or self._device_io_busy()
         if busy:
             event.ignore()
             if not self._closing:
@@ -356,6 +359,8 @@ class MainWindow(QMainWindow):
                 self.hdx_panel.stop_live()
                 self.camera_panel.stop_live(abort=True)
                 self.setEnabled(False)
+                self.statusBar().showMessage("Closing after active device I/O finishes "
+                                             "(a running monochromator move is not interrupted)…")
             QTimer.singleShot(100, self.close)
             return
         self._save_settings()

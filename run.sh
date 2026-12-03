@@ -6,15 +6,16 @@
 set -e
 cd "$(dirname "$0")"
 
-# Find Python 3.11+
+# Find Python 3.11-3.14, newest first.
+# shortcut: 3.15 is excluded because seabreeze has no 3.15 wheel yet; raise the bound when it ships one.
 PY=""
-for c in python3.12 python3.11 python3.13 python3 python py; do
-    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+for c in python3.14 python3.13 python3.12 python3.11 python3 python py; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 1)' 2>/dev/null; then
         PY="$c"; break
     fi
 done
 if [ -z "$PY" ]; then
-    echo "ERROR: Python 3.11 or newer is required: https://www.python.org/downloads/"
+    echo "ERROR: Python 3.11 to 3.14 is required: https://www.python.org/downloads/"
     exit 1
 fi
 

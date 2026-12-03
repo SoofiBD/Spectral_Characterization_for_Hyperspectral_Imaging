@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, Q
 from analysis.spectral_analysis import analyze_spectrum
 from analysis.session_analysis import load_results
 from acquisition.session import load_verified
-from acquisition.hdx_measurement import record_measurement
+from acquisition.hdx_measurement import record_measurement, store_dark
 from devices.ocean_hdx import OceanHDXController
 from gui.widgets import IntSpinBox, NumberSpinBox, commit_spinboxes, hint, set_role, side_column
 from gui.workers import LiveAcquisitionThread, run_task
@@ -362,10 +362,7 @@ class HDXPanel(QWidget):
                             mean.shape != wl.shape or not np.all(np.isfinite(raw)) or
                             not np.allclose(raw.mean(axis=0), mean)):
                         raise ValueError("Invalid dark arrays or wavelength axis")
-                    self.ctrl.dark_scans = list(raw.copy())
-                    self.ctrl.dark = mean.copy()
-                    self.ctrl.dark_integration_ms = ref["integration_ms"]
-                    self.ctrl.dark_captured_utc = ref["captured_utc"]
+                    store_dark(self.ctrl, raw.copy(), ref["captured_utc"])  # integration checked above
             self.log_message.emit(f"Verified dark loaded from {path}")
             self._update_state()
         except Exception as exc:
@@ -381,6 +378,9 @@ class HDXPanel(QWidget):
             self._live = LiveAcquisitionThread(self.ctrl, self)
             thread = self._live
             thread.error.connect(lambda m, t=thread: self._on_live_error(t, m))
+            # Connected before start: a thread that ends while stop_live runs is still removed
+            # (the queued signal is handled after stop_live has added it to _stopping).
+            thread.finished.connect(lambda t=thread: (self._stopping.discard(t), self._update_state()))
             # Set the integration time in the worker thread, never on the GUI thread
             run_task(self.ctrl.set_integration_time, ms,
                      on_error=lambda m: self.log_message.emit(f"Spectrometer: {m}"),
@@ -409,7 +409,7 @@ class HDXPanel(QWidget):
         # Leave the event loop at least half the time for user input
         self._live_timer.setInterval(int(min(500, max(50, 2 * cost_ms))))
 
-    def stop_live(self, block: bool = False):
+    def stop_live(self):
         """Stop live mode immediately. The thread finishes its current exposure in the
         background (the controller lock prevents overlapping acquisitions)."""
         self._live_timer.stop()
@@ -417,11 +417,8 @@ class HDXPanel(QWidget):
         if thread is None:
             return
         thread.stop()
-        if block:
-            thread.wait(15000)
-        elif thread.isRunning():
+        if thread.isRunning():
             self._stopping.add(thread)
-            thread.finished.connect(lambda t=thread: (self._stopping.discard(t), self._update_state()))
 
     def show_spectrum(self, wl, inten, set_wavelength=None):
         self._last = (wl, inten)
@@ -463,5 +460,9 @@ class HDXPanel(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Save spectrum", str(self.data_dir / "spectrum.csv"),
                                               "CSV (*.csv)")
         if path:
-            pd.DataFrame({"wavelength_nm": self._last[0], "intensity": self._last[1]}).to_csv(path, index=False)
+            try:
+                pd.DataFrame({"wavelength_nm": self._last[0], "intensity": self._last[1]}).to_csv(path, index=False)
+            except Exception as exc:  # disk full, read-only folder: tell the user, nothing was saved
+                QMessageBox.critical(self, "Save failed", str(exc))
+                return
             self.log_message.emit(f"Spectrum saved to {path}")

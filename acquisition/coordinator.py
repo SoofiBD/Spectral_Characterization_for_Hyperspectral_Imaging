@@ -22,12 +22,20 @@ from typing import Callable
 import numpy as np
 
 from acquisition.camera_measurement import check_raw16
+from acquisition.hdx_measurement import store_dark, write_dark_reference
 from acquisition.session import Session, save_spectra, utc_now
 from devices.asi_camera import CameraError
 from devices.contracts import Camera, Spectrometer, scan_access
 from devices.monochromator import MOVE_TIMEOUT_S, MonochromatorController, MonochromatorError
 
 POSITION_TOLERANCE_NM = 0.5  # reported vs target; lab firmware reports within ~0.01 nm
+MIN_PREPOSITION_NM = 200.0  # lowest pre-position target (lower limit of the simulator/firmware range)
+
+
+def preposition_target(start: float, step: float) -> float:
+    """First move: two steps below the start, so the forward scan approaches from below. Starts
+    closer than two steps to MIN_PREPOSITION_NM cannot be approached from below."""
+    return max(start - 2 * step, MIN_PREPOSITION_NM)
 
 
 class State(str, Enum):
@@ -168,7 +176,7 @@ class ScanCoordinator:
         # Approach the start from below so the forward scan has a consistent backlash direction
         self._check_abort()
         self._set(State.MOVING, "pre-positioning")
-        target = max(plan[0][1] - 2 * p["step"], 200.0)
+        target = preposition_target(plan[0][1], p["step"])
         reported, timing = self._move(target)
         s.manifest["preposition"] = {"target_nm": target, "reported_nm": reported, **timing}
         s.checkpoint()
@@ -288,10 +296,7 @@ class ScanCoordinator:
             s.manifest["dark_exposures"].append(s.record(name))
             s.checkpoint()
             scans.append(counts)
-        self.hdx.dark_scans = scans
-        self.hdx.dark = np.mean(scans, axis=0)
-        self.hdx.dark_integration_ms = self.hdx.integration_time_ms
-        self.hdx.dark_captured_utc = utc_now()
+        store_dark(self.hdx, scans, utc_now())
         self._record_references()
 
     def _confirm(self, text: str):
@@ -306,13 +311,8 @@ class ScanCoordinator:
     def _record_references(self):
         s = self.session
         if self.hdx is not None and self.hdx.dark_active and "hdx_dark" not in s.manifest["references"]:
-            save_spectra(s.root / "dark.npz", wavelength_nm=self.hdx.wavelengths,
-                         raw_scans=np.asarray(self.hdx.dark_scans), mean_raw=self.hdx.dark)
-            s.set_reference("hdx_dark", {**s.record("dark.npz"),
-                                         "captured_utc": getattr(self.hdx, "dark_captured_utc", None),
-                                         "integration_ms": self.hdx.dark_integration_ms,
-                                         "n_scans": len(self.hdx.dark_scans),
-                                         "measured_in_this_session": bool(self.p["measure_dark"])})
+            write_dark_reference(s, self.hdx.wavelengths, self.hdx.dark_scans, self.hdx.dark_integration_ms,
+                                 getattr(self.hdx, "dark_captured_utc", None), bool(self.p["measure_dark"]))
         if self._camera_dark is not None and "camera_dark" not in s.manifest["references"]:
             # Settings travel with the reference so analysis can refuse a mismatched dark
             s.set_reference("camera_dark", {**self._camera_dark, **s.record("camera_dark.npy"),

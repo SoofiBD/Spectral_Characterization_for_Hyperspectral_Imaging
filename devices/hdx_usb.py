@@ -41,6 +41,10 @@ class HDXError(Exception):
     pass
 
 
+class HDXNoReply(HDXError):
+    """No valid reply after all retries (timeouts or corrupt frames): the HDX is unresponsive."""
+
+
 class HDXUSB:
     model = "HDX"
 
@@ -52,6 +56,11 @@ class HDXUSB:
         self._lock = threading.RLock()
         self._int_us = 100_000
         self._stale_wait_ms = 0  # set after a timeout: wait this long for a late reply to flush
+        # OBP "regarding" field: a request number the device may echo in its reply. Whether this
+        # HDX echoes it is learned from the first reply; if it does, replies to other requests
+        # (late or duplicated) are rejected even when they have the same message type.
+        self._seq = 0
+        self.echoes_regarding: bool | None = None
         try:
             if dev.is_kernel_driver_active(0):
                 dev.detach_kernel_driver(0)
@@ -85,11 +94,7 @@ class HDXUSB:
         for dev in devices:
             try:
                 spec = cls(dev)
-            except HDXError as exc:
-                if "timed out" not in str(exc):
-                    errors.append(str(exc))
-                    cls._release(dev)
-                    continue
+            except HDXNoReply:
                 # The HDX can stay unresponsive after an interrupted session (it is not
                 # power-cycled by replugging USB when externally powered). A USB reset
                 # followed by a few seconds of settling brings it back.
@@ -118,21 +123,21 @@ class HDXUSB:
             except self._usb.core.USBError:
                 return
 
-    def _send(self, msg_type: int, payload: bytes = b"", request_ack: bool = False):
+    def _send(self, msg_type: int, payload: bytes = b"", request_ack: bool = False, regarding: int = 0):
         if len(payload) <= 16:
             immediate, imm_len, body = payload.ljust(16, b"\0"), len(payload), b""
         else:
             immediate, imm_len, body = b"\0" * 16, 0, payload
         header = HEADER.pack(START, VERSION, FLAG_REQUEST_ACK if request_ack else 0, 0, msg_type,
-                             0, b"\0" * 6, 0, imm_len, immediate, len(body) + FOOTER.size)
+                             regarding, b"\0" * 6, 0, imm_len, immediate, len(body) + FOOTER.size)
         self._dev.write(EP_OUT, header + body + FOOTER.pack(b"\0" * 16, END), 2000)
 
-    def _receive_message(self, timeout_ms: int) -> tuple[int, bytes] | None:
-        """Read one OBP message. Returns (msg_type, payload), or None for a corrupt frame."""
+    def _receive_message(self, timeout_ms: int) -> tuple[int, int, bytes] | None:
+        """Read one OBP message. Returns (msg_type, regarding, payload), or None for a corrupt frame."""
         buf = bytes(self._dev.read(EP_IN, 16384, timeout_ms))
         while len(buf) < HEADER.size:
             buf += bytes(self._dev.read(EP_IN, 16384, timeout_ms))
-        (start, _version, flags, errno, msg_type, _reg, _res, _ck, imm_len, immediate,
+        (start, _version, flags, errno, msg_type, regarding, _res, _ck, imm_len, immediate,
          remaining) = HEADER.unpack(buf[:HEADER.size])
         if start != START:
             return None
@@ -144,15 +149,16 @@ class HDXUSB:
         if flags & FLAG_NACK or errno:
             raise HDXError(f"HDX error {errno}: {OBP_ERRORS.get(errno, 'unknown')}")
         payload = immediate[:imm_len] if imm_len else buf[HEADER.size:total - FOOTER.size]
-        return msg_type, payload
+        return msg_type, regarding, payload
 
     def _transact(self, msg_type: int, payload: bytes = b"", request_ack: bool = False,
                   timeout_ms: int = 1000, retries: int = 4) -> bytes:
         """Send a request and return the payload of the matching reply.
 
         Over some USB paths (seen through a hub) the HDX occasionally loses or repeats a reply
-        packet. All messages used here are idempotent, so stale/duplicate replies are discarded
-        by message type and a missing reply simply triggers a resend.
+        packet. All messages used here are idempotent, so a missing reply simply triggers a
+        resend. Stale/duplicate replies are discarded by message type and, when the device echoes
+        the request number, by request number (each attempt gets a new number).
         """
         usb_err = self._usb.core.USBError
         with self._lock:
@@ -161,8 +167,10 @@ class HDXUSB:
                 if self._stale_wait_ms:
                     self._drain(self._stale_wait_ms)
                     self._stale_wait_ms = 0
+                self._seq = self._seq % 0xFFFFFFFF + 1
+                seq = self._seq
                 try:
-                    self._send(msg_type, payload, request_ack)
+                    self._send(msg_type, payload, request_ack, seq)
                 except usb_err as exc:
                     last_exc = exc
                     continue
@@ -186,13 +194,20 @@ class HDXUSB:
                         self._drain()
                         last_exc = HDXError("corrupt reply")
                         break
-                    if msg[0] == msg_type:
-                        return msg[1]
-                    # reply to an earlier request: ignore and keep reading
+                    reply_type, regarding, body = msg
+                    if reply_type != msg_type:
+                        continue  # reply to an earlier request of another type: keep reading
+                    if self.echoes_regarding is None:  # first reply of this session decides
+                        self.echoes_regarding = regarding == seq
+                    if self.echoes_regarding and regarding != seq:
+                        continue  # late or repeated reply to an earlier request of this type
+                    return body
+            if last_exc is None or isinstance(last_exc, (self._usb.core.USBTimeoutError, HDXError)):
+                raise HDXNoReply(f"No reply to message 0x{msg_type:08x} after {retries} attempts: {last_exc}")
             raise HDXError(f"No reply to message 0x{msg_type:08x} after {retries} attempts: {last_exc}")
 
-    def _query(self, msg_type: int, payload: bytes = b"", timeout_ms: int = 1000) -> bytes:
-        return self._transact(msg_type, payload, timeout_ms=timeout_ms)
+    def _query(self, msg_type: int, payload: bytes = b"", timeout_ms: int = 1000, retries: int = 4) -> bytes:
+        return self._transact(msg_type, payload, timeout_ms=timeout_ms, retries=retries)
 
     def _command(self, msg_type: int, payload: bytes = b""):
         self._transact(msg_type, payload, request_ack=True)
@@ -214,8 +229,9 @@ class HDXUSB:
     def intensities(self, correct_dark_counts: bool = False, correct_nonlinearity: bool = False) -> np.ndarray:
         # A lost reply is resent after this timeout, so keep the margin short: with a 3 s margin
         # each dropped USB packet froze live view for >3 s. Measured replies arrive within
-        # the exposure time + a few ms.
-        raw = self._query(GET_RAW_SPECTRUM_HDX, timeout_ms=self._int_us // 1000 + 300)
+        # the exposure time + a few ms. Two attempts: each failed one costs up to two exposure
+        # times (wait + flush) while the lock is held, which blocks Stop for long exposures.
+        raw = self._query(GET_RAW_SPECTRUM_HDX, timeout_ms=self._int_us // 1000 + 300, retries=2)
         need = HDX_PIXELS * 2
         if len(raw) < need:
             raise HDXError(f"Short spectrum: {len(raw)} bytes, expected {need}")

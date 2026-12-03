@@ -186,6 +186,18 @@ def main():
         assert len(cp.rows) == 5 and cp.last_csv.is_file()
         hdr = cp.export_cube()
         assert "bands = 3" in hdr.read_text()
+        again = cp.export_cube()  # a second export goes to a new folder; the first cube is kept
+        assert again.parent != hdr.parent and hdr.is_file() and run not in again.parents
+        assert cp.last_csv == run.parent / f"{run.name}_summary.csv" and not (run / "summary.csv").exists()
+        try:
+            cp.save_csv(run / "results.csv")
+            raise AssertionError("CSV written into the raw run folder")
+        except ValueError:
+            pass
+        QFileDialog.getOpenFileName = lambda *a, **k: (str(cp.last_csv), "CSV")
+        cp.rows.clear()
+        cp.load_csv()  # camera-only summary has no spectral columns but still loads
+        assert len(cp.rows) == 5 and cp.run_dir == run and cp.table.rowCount() == 5
         QFileDialog.getExistingDirectory = lambda *a, **k: str(run)
         cp.rows.clear()
         cp.load_run()  # reopen manifest: camera rows come back without spectral metrics

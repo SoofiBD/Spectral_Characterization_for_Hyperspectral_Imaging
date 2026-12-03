@@ -6,7 +6,7 @@ to try acquisition, analysis and exports without hardware.
 
 ## Installation
 
-Requires Python 3.11 or newer.
+Requires Python 3.11 to 3.14 (seabreeze has no 3.15 wheel yet).
 
 ```bash
 cd spectral_characterization
@@ -130,13 +130,14 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    * **Measure background (dark) first** asks once (real hardware) to block the light, then takes one
      camera dark frame and, only if the HDX is selected, the HDX dark exposures. They are separate
      references (`camera_dark`, `hdx_dark`); no HDX dark is requested or recorded without the HDX.
-   * Each scan creates `data/run_<timestamp>/`. `summary.csv` contains derived results;
+   * Each scan creates `data/run_<timestamp>/` for raw data only. The derived results are saved next
+     to it as `data/run_<timestamp>_summary.csv` (CSV export refuses run folders);
      `dark.npz` and one numbered `.npz` per scan point preserve the full HDX wavelength axis
      and every uncorrected exposure; `camera_dark.npy` and one numbered `.npy` per point hold the
      untouched RAW16 camera frames. `manifest.json` (see below) records settings, devices,
      timestamps and the SHA-256 of every raw file. Every HDX exposure is written and recorded immediately, followed by the per-point aggregate
      and camera frame. Completed and partial points survive interruption; raw paths cannot be overwritten.
-   * **ENVI Cube** writes `data/run_<timestamp>_envi/cube.hdr|raw|json` (float32 BSQ,
+   * **ENVI Cube** writes `data/run_<timestamp>_envi_<stamp>/cube.hdr|raw|json` (a new folder per export; float32 BSQ,
      forward points, camera dark subtracted) from the verified raw frames. `cube.hdr` (cube version 3)
      also lists band names, reported wavelengths, units, direction, dark/white status, camera model,
      serial, SDK, exposure, gain, offset, binning, ROI, ADC bit depth, RAW16 saturation level and the
@@ -208,8 +209,10 @@ itself: never run it while this application is connected.
 
 ## Analysis
 * **Peak:** a Gaussian (log-parabolic) sub-pixel fit. The search is limited to ±30 nm around the set
-  wavelength, after the baseline is subtracted.
+  wavelength, after the baseline is subtracted. A maximum on the window edge (line outside the window)
+  or a set wavelength outside the spectrometer range gives no peak (NaN), not a wrong one.
 * **Error:** measured − set. The summary reports the mean, the maximum |error|, RMSE and MAE.
+  Points with saturated HDX pixels are counted but left out of the error and FWHM statistics.
 * **FWHM:** taken from the interpolated half-maximum crossings.
 * **Peak intensity / integrated intensity:** the integrated value uses the trapezoid rule over ±1.5 FWHM.
 * **SNR:** peak above baseline divided by the robust (MAD) full-spectrum baseline noise;

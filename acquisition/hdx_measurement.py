@@ -6,6 +6,26 @@ from acquisition.session import Session, save_spectra, utc_now
 from devices.contracts import scan_access
 
 
+# The two helpers below are the only places that set a controller's background or write the
+# hdx_dark reference; stationary measurements, scans and the HDX panel all use them.
+def store_dark(hdx, scans, captured_utc: str | None):
+    """Make `scans` (raw dark exposures at the current integration time) the active background."""
+    hdx.dark_scans = [np.asarray(s) for s in scans]
+    hdx.dark = np.mean(hdx.dark_scans, axis=0)
+    hdx.dark_integration_ms = hdx.integration_time_ms
+    hdx.dark_captured_utc = captured_utc
+
+
+def write_dark_reference(session: Session, wl, scans, integration_ms: float, captured_utc: str | None,
+                         measured: bool):
+    """Save dark.npz (every raw exposure + mean) and record it as the run's hdx_dark reference."""
+    raw = np.asarray(scans)
+    save_spectra(session.root / "dark.npz", wavelength_nm=wl, raw_scans=raw, mean_raw=raw.mean(axis=0))
+    session.set_reference("hdx_dark", {
+        **session.record("dark.npz"), "integration_ms": integration_ms, "captured_utc": captured_utc,
+        "n_scans": len(raw), "measured_in_this_session": measured})
+
+
 def record_measurement(hdx, root: Path, integration_ms: float, count: int,
                        target_nm: float, dark: bool = False):
     if not isinstance(count, int) or count < 1 or not np.isfinite(target_nm):
@@ -34,12 +54,8 @@ def record_measurement(hdx, root: Path, integration_ms: float, count: int,
         })
         try:
             if not dark and hdx.dark_active:
-                save_spectra(root / "dark.npz", wavelength_nm=wl,
-                             raw_scans=np.asarray(hdx.dark_scans), mean_raw=hdx.dark)
-                session.set_reference("hdx_dark", {
-                    **session.record("dark.npz"), "integration_ms": hdx.dark_integration_ms,
-                    "captured_utc": hdx.dark_captured_utc, "n_scans": len(hdx.dark_scans),
-                    "measured_in_this_session": False})
+                write_dark_reference(session, wl, hdx.dark_scans, hdx.dark_integration_ms,
+                                     hdx.dark_captured_utc, measured=False)
             point = {"index": 0, "status": "partial", "direction": "forward",
                      "target_nm": target_nm, "reported_nm": None,
                      "started_utc": utc_now(), "references": list(session.manifest["references"]),
@@ -65,11 +81,8 @@ def record_measurement(hdx, root: Path, integration_ms: float, count: int,
             raw = np.asarray(scans)
             mean = raw.mean(axis=0)
             if dark:
-                save_spectra(root / "dark.npz", wavelength_nm=wl, raw_scans=raw, mean_raw=mean)
                 captured = utc_now()
-                session.set_reference("hdx_dark", {
-                    **session.record("dark.npz"), "integration_ms": hdx.integration_time_ms,
-                    "captured_utc": captured, "n_scans": count, "measured_in_this_session": True})
+                write_dark_reference(session, wl, scans, hdx.integration_time_ms, captured, measured=True)
             else:
                 name = "0000_forward_spectrum.npz"
                 save_spectra(root / name, wavelength_nm=wl, raw_scans=raw,
@@ -78,9 +91,8 @@ def record_measurement(hdx, root: Path, integration_ms: float, count: int,
                     **session.record(name), "integration_ms": hdx.integration_time_ms, "n_scans": count})
                 session.checkpoint()
             session.finish("complete")
-            if dark:
-                hdx.dark_scans, hdx.dark = scans, mean.copy()
-                hdx.dark_integration_ms, hdx.dark_captured_utc = hdx.integration_time_ms, captured
+            if dark:  # the controller uses the dark only after the run is safely recorded
+                store_dark(hdx, scans, captured)
             elif hdx.dark_active:
                 mean = mean - hdx.dark
             saturated = int(np.count_nonzero(raw >= hdx.max_intensity))

@@ -61,6 +61,7 @@ def test_single_point_end_to_end():
     manifest, good, problems = load_verified(session.root)
     assert manifest["status"] == "complete" and not problems, problems
     assert len(good) == 1 and set(manifest["references"]) == {"hdx_dark", "camera_dark"}
+    assert set(manifest["references"]["hdx_dark"]) == {"file", "bytes", "sha256", "integration_ms", "captured_utc", "n_scans", "measured_in_this_session"}  # same record as stationary runs
     pt = good[0]
     assert pt["reported_nm"] == 500 and pt["camera"]["width"] == 64
     frame = np.load(session.root / pt["camera"]["file"])
@@ -462,6 +463,16 @@ def test_spectrometer_white_export():
         raise AssertionError('wrong white spectrometer accepted')
     except ValueError as exc:
         assert 'identity' in str(exc)
+    assert result['spectra'][0]['sample_saturated_pixels']==0
+    m['devices']['spectrometer']['info']=json.loads((roots[0]/'manifest.json').read_text())['devices']['spectrometer']['info']
+    mpath.write_text(json.dumps(m))
+    spath=roots[0]/'manifest.json'
+    sm=json.loads(spath.read_text());sm['devices']['spectrometer']['max_intensity']=1  # every sample pixel clipped
+    spath.write_text(json.dumps(sm))
+    out=export_white_spectra(roots[0],roots[1],tmp/'clipped')
+    rec=json.loads((out/'normalization.json').read_text())['spectra'][0]
+    with np.load(out/rec['file']) as z:
+        assert np.isnan(z['relative_signal']).all() and rec['sample_saturated_pixels']==z['relative_signal'].size
     print('spectrometer white normalization OK')
 
 
@@ -576,6 +587,26 @@ def test_nm_scale_converts_commands_and_positions():
     mono.send_raw("goto:500")
     assert abs(mono.position_nm - 500) < 0.01
     assert sent == ["SET:402.348", "GOTO:809.553", "GOTO:505.97"], sent
+
+
+def test_peak_search_window_and_saturated_summary():
+    import pandas as pd
+    from analysis.spectral_analysis import analyze_spectrum, summarize
+    wl = np.linspace(400, 800, 2001)
+    noise = np.random.default_rng(1).normal(0, 5, wl.size)
+    line = lambda c: 100 + noise + 10000 * np.exp(-0.5 * ((wl - c) / 1.5) ** 2)
+    assert abs(analyze_spectrum(wl, line(600), 600).error_nm) < 0.2
+    off = analyze_spectrum(wl, line(635), 600)  # line 35 nm away: only its tail is in the window
+    assert np.isnan(off.measured_peak) and np.isnan(off.error_nm), off
+    outside = analyze_spectrum(wl, line(600), 900)  # target outside the spectrometer range
+    assert np.isnan(outside.measured_peak) and np.isnan(outside.fwhm_nm), outside
+    df = pd.DataFrame({"direction": ["forward"] * 3, "set_wavelength": [500, 600, 700],
+                       "error_nm": [0.1, -0.1, 5.0], "fwhm_nm": [2.0, 2.0, 9.0], "snr": [50, 50, 50],
+                       "measured_peak": [500.1, 599.9, 705.0], "saturated_pixels": [0, 0, 12]})
+    s = summarize(df)
+    assert s["n_points"] == 3 and s["n_saturated"] == 1
+    assert abs(s["max_abs_error_nm"] - 0.1) < 1e-12 and s["max_fwhm_nm"] == 2.0, s
+    print("peak search window edge, out-of-range target and saturated summary OK")
 
 
 if __name__ == "__main__":

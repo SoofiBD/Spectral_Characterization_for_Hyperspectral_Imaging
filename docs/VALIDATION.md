@@ -6,6 +6,7 @@
 .venv/bin/python tests/test_scan.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_scan_preflight.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_hdx_recording.py
+.venv/bin/python tests/test_hdx_usb.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_simulation.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_gui_safety.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_camera.py
@@ -66,7 +67,8 @@ This is relative reflectance assuming a unit white standard, not absolute radiom
 HDX raw spectra remain in original counts. **White Spectra** separately writes
 `relative_signal` NPZ arrays using the same dark/white ratio. Spectrometer identity, wavelength axis,
 integration time, scan direction, reference coverage and saturation are checked. Non-positive white
-denominators become NaN; off-line pixels can therefore be undefined. These ratios are not absolute
+denominators and clipped sample pixels become NaN (counted as `invalid_denominator_pixels` and
+`sample_saturated_pixels`); off-line pixels can therefore be undefined. These ratios are not absolute
 radiometric calibration.
 
 ## Required lab acceptance (operator approval required)

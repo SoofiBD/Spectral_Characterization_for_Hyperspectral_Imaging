@@ -189,7 +189,6 @@ class OceanHDXController:
         self._lock = threading.RLock()
         self._wavelengths: np.ndarray | None = None
         self.integration_time_ms = 100.0
-        self.correct_dark = False
         self.max_intensity = 65535.0
         self.dark_captured_utc = None
         # Background (dark) spectrum, valid only for the integration time it was taken at
@@ -228,7 +227,6 @@ class OceanHDXController:
                     self._spec = HDXUSB.open(serial_number)
                 except Exception as exc:
                     raise SpectrometerError(f"HDX connection failed: {exc}") from exc
-                self.correct_dark = False
             else:
                 try:
                     select_backend(self.backend)
@@ -244,8 +242,6 @@ class OceanHDXController:
                         self._spec = Spectrometer.from_first_available()
                 except Exception as exc:
                     raise SpectrometerError(f"No Ocean spectrometer found: {exc}") from exc
-                # Seabreeze wraps the HDX in a different class; dark correction support varies
-                self.correct_dark = False
             try:
                 self._wavelengths = np.asarray(self._spec.wavelengths(), dtype=float)
                 if self._wavelengths.ndim != 1 or self._wavelengths.size < 2 or not np.all(np.isfinite(self._wavelengths)):
@@ -329,12 +325,3 @@ class OceanHDXController:
             self.dark_scans = []
             self.dark_integration_ms = None
             self.dark_captured_utc = None
-
-    def acquire_averaged(self, n: int) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
-        """Average n scans. Also returns individual scans for repeatability analysis."""
-        scans = []
-        wl = None
-        for _ in range(max(1, int(n))):
-            wl, inten = self.acquire_spectrum()
-            scans.append(inten)
-        return wl, np.mean(scans, axis=0), scans

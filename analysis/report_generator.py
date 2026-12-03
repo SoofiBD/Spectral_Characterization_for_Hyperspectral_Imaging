@@ -75,6 +75,7 @@ def generate_report(path: str | Path, params: dict, summary: dict,
     s = summary
     res = [["Metric", "Value"],
            ["Number of points", str(s.get("n_points", "n/a"))],
+           ["Saturated points (left out of error/FWHM)", str(s.get("n_saturated", "n/a"))],
            ["Mean wavelength error", _fmt(s.get("mean_error_nm"))],
            ["Maximum |wavelength error|", _fmt(s.get("max_abs_error_nm"))],
            ["RMSE", _fmt(s.get("rmse_nm"))],

@@ -42,25 +42,27 @@ def export_white_spectra(session_dir: Path, white_dir: Path, out_dir: Path):
             raise ValueError('White reference wavelength/direction missing')
         if point['hdx']['integration_ms'] != ref['hdx']['integration_ms']:
             raise ValueError('White reference integration mismatch')
-        axis, signal, _ = _corrected(sample, sm, point)
+        axis, signal, raw_sample = _corrected(sample, sm, point)
         white_axis, denominator, raw_white = _corrected(white, wm, ref)
         if not np.array_equal(axis, white_axis):
             raise ValueError('White reference wavelength calibration mismatch')
         saturation = wm['devices']['spectrometer'].get('max_intensity', 65535)
         if np.any(raw_white >= saturation):
             raise ValueError('White reference spectrum is saturated')
+        # Clipped sample pixels would give a too-low ratio: they become NaN and are counted.
+        clipped = np.any(raw_sample >= sm['devices']['spectrometer'].get('max_intensity', 65535), axis=0)
         valid = np.isfinite(denominator) & (denominator > 0)
-        ratio = np.divide(signal, denominator, out=np.full_like(signal, np.nan), where=valid)
-        prepared.append((point, ref, axis, ratio, int(np.count_nonzero(~valid))))
+        ratio = np.divide(signal, denominator, out=np.full_like(signal, np.nan), where=valid & ~clipped)
+        prepared.append((point, ref, axis, ratio, int(np.count_nonzero(~valid)), int(np.count_nonzero(clipped))))
     if not prepared:
         raise ValueError('No verified spectrometer measurements')
     output.mkdir(parents=True, exist_ok=False)
     records = []
-    for point, ref, axis, ratio, invalid in prepared:
+    for point, ref, axis, ratio, invalid, clipped in prepared:
         name = f"{point['index']:04d}_{point['direction']}_{point['target_nm']:g}nm.npz"
         save_spectra(output / name, wavelength_nm=axis, relative_signal=ratio)
         records.append({**file_record(output, name), 'source': point['hdx'], 'white': ref['hdx'],
-                        'invalid_denominator_pixels': invalid})
+                        'invalid_denominator_pixels': invalid, 'sample_saturated_pixels': clipped})
     (output / 'normalization.json').write_text(json.dumps({
         'created_utc': utc_now(), 'units': 'relative signal ratio',
         'formula': '(sample - sample_dark) / (white - white_dark)',

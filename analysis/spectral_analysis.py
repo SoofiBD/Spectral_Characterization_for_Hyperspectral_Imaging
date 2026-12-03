@@ -54,8 +54,8 @@ def analyze_spectrum(wavelength: np.ndarray, intensity: np.ndarray,
     # Restrict the search to a window around the set wavelength (avoids 2nd order / stray peaks)
     if set_wavelength is not None:
         mask = np.abs(wl - set_wavelength) <= search_window_nm
-        if mask.sum() < 5:
-            mask = np.ones_like(wl, dtype=bool)
+        if mask.sum() < 5:  # target outside the spectrometer range: no line can be identified
+            return LineResult(float(set_wavelength), np.nan, np.nan, np.nan, np.nan, np.nan, np.nan)
     else:
         mask = np.ones_like(wl, dtype=bool)
     idx = np.flatnonzero(mask)
@@ -65,7 +65,8 @@ def analyze_spectrum(wavelength: np.ndarray, intensity: np.ndarray,
 
     nan_result = LineResult(set_wavelength if set_wavelength is not None else np.nan,
                             np.nan, np.nan, np.nan, peak_val, np.nan, peak_val / noise)
-    if peak_val <= 3 * noise or i_peak in (0, wl.size - 1):
+    # A maximum on the search-window edge is a line tail (line outside the window), not a peak
+    if peak_val <= 3 * noise or i_peak in (0, wl.size - 1, idx[0], idx[-1]):
         return nan_result
 
     # Sub-pixel peak: parabolic fit on log intensity (exact for Gaussian lines)
@@ -125,14 +126,19 @@ def peak_repeatability(wavelength: np.ndarray, scans: list[np.ndarray],
 
 
 def summarize(df: pd.DataFrame) -> dict:
-    """Summary statistics for the report. Uses the forward scan if a direction column exists."""
+    """Summary statistics for the report. Uses the forward scan if a direction column exists.
+    Points with saturated pixels are counted but left out of the error and FWHM statistics:
+    a clipped line top shifts the fitted peak and widens the FWHM."""
     if df.empty:
         return {}
     fwd = df[df["direction"] == "forward"] if "direction" in df else df
-    err = fwd["error_nm"].dropna().to_numpy()
-    fwhm = fwd["fwhm_nm"].dropna().to_numpy()
+    saturated = fwd["saturated_pixels"].fillna(0) > 0 if "saturated_pixels" in fwd else pd.Series(False, index=fwd.index)
+    clean = fwd[~saturated]
+    err = clean["error_nm"].dropna().to_numpy()
+    fwhm = clean["fwhm_nm"].dropna().to_numpy()
     out = {
         "n_points": int(len(fwd)),
+        "n_saturated": int(saturated.sum()),
         "mean_error_nm": float(np.mean(err)) if err.size else np.nan,
         "max_abs_error_nm": float(np.max(np.abs(err))) if err.size else np.nan,
         "rmse_nm": float(np.sqrt(np.mean(err ** 2))) if err.size else np.nan,

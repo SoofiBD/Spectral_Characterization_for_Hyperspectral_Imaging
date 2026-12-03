@@ -19,14 +19,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFile
                                QMessageBox, QProgressBar, QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from acquisition.coordinator import ScanCoordinator, State, scan_plan
+from acquisition.coordinator import ScanCoordinator, preposition_target, scan_plan
 from analysis.cube_export import export_envi
 from analysis.white_export import export_white_spectra
 from analysis.session_analysis import analyze_raw, camera_row, load_results
 from analysis.report_generator import generate_report
-from analysis.spectral_analysis import (CSV_COLUMNS, analyze_spectrum, peak_repeatability,
-                                        relative_response, summarize)
-from devices.asi_camera import ASICameraClient, CameraError
+from analysis.spectral_analysis import CSV_COLUMNS, relative_response, summarize
+from devices.asi_camera import ASICameraClient
 from devices.monochromator import MonochromatorController
 from devices.ocean_hdx import OceanHDXController
 from gui.widgets import IntSpinBox, NumberSpinBox, commit_spinboxes, hint, side_column
@@ -477,7 +476,7 @@ class CharacterizationPanel(QWidget):
         step = self.step_spin.value()
         plan = scan_plan(self.start_spin.value(), self.stop_spin.value(), step, self.bwd_chk.isChecked())
         hdx = len(plan) * self.avg_spin.value() if self.hdx_box.isChecked() else 0
-        return len(plan), hdx, max(plan[0][1] - 2 * step, 200.0)
+        return len(plan), hdx, preposition_target(plan[0][1], step)
 
     def _update_plan(self, *_):
         self.cam_view.setVisible(self.cam_box.isChecked())
@@ -691,12 +690,7 @@ class CharacterizationPanel(QWidget):
             self.live_set.setValue(res["set_wavelength"])
             if res["direction"] == "forward" and abs(res["set_wavelength"] / PROFILE_EVERY_NM - round(res["set_wavelength"] / PROFILE_EVERY_NM)) < 1e-6:
                 self.profiles[res["set_wavelength"]] = (wl, avg)
-        r = self.table.rowCount()
-        self.table.insertRow(r)
-        for c, key in enumerate(self.TABLE_COLS):
-            v = res.get(key)
-            text = f"{v:.4f}" if isinstance(v, float) else str(v)
-            self.table.setItem(r, c, QTableWidgetItem(text))
+        self._append_table_row(res)
         self.table.scrollToBottom()
         draw_plots(self.plots, self.dataframe, self.profiles)
 
@@ -751,10 +745,21 @@ class CharacterizationPanel(QWidget):
         if self.rows:
             self._show_summary()
             try:
-                self.last_csv = self.save_csv(self.run_dir / "summary.csv")
+                self.last_csv = self.save_csv(self.summary_path())
                 self.log_message.emit(f"Results auto-saved to {self.last_csv}")
             except Exception as exc:
                 self.log_message.emit(f"Auto-save failed: {exc}")
+
+    def _append_table_row(self, res: dict):
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        for c, key in enumerate(self.TABLE_COLS):
+            v = res.get(key)
+            self.table.setItem(r, c, QTableWidgetItem(f"{v:.4f}" if isinstance(v, float) else str(v)))
+
+    def summary_path(self) -> Path:
+        """Derived results go next to the run folder, never inside it (raw data only there)."""
+        return self.run_dir.parent / f"{self.run_dir.name}_summary.csv"
 
     def _show_summary(self):
         df = self.dataframe
@@ -770,7 +775,8 @@ class CharacterizationPanel(QWidget):
         def f(k, d=3):
             v = s.get(k)
             return "n/a" if v is None or not np.isfinite(v) else f"{v:.{d}f}"
-        lines = [f"Points: {s.get('n_points')}",
+        lines = [f"Points: {s.get('n_points')}" + (f" ({s['n_saturated']} saturated, left out of error/FWHM)"
+                                                  if s.get("n_saturated") else ""),
                  f"Mean error: {f('mean_error_nm')} nm",
                  f"Max |error|: {f('max_abs_error_nm')} nm",
                  f"RMSE: {f('rmse_nm')} nm",
@@ -785,6 +791,8 @@ class CharacterizationPanel(QWidget):
     def save_csv(self, path: Path) -> Path:
         if path.suffix.lower() != ".csv":
             raise ValueError("CSV export requires a .csv path; raw files cannot be overwritten")
+        if (path.parent / "manifest.json").exists():
+            raise ValueError("Choose a folder outside the acquisition run; run folders hold raw data only")
         df = self.dataframe
         base = CSV_COLUMNS if "measured_peak" in df else ["set_wavelength"]
         cols = base + [c for c in ("direction", "peak_mean_nm", "peak_std_nm", "reported_position", "saturated_pixels",
@@ -834,11 +842,7 @@ class CharacterizationPanel(QWidget):
             self.table.setRowCount(0)
             for row in rows:
                 self.rows.append(row)
-                index = self.table.rowCount()
-                self.table.insertRow(index)
-                for column, key in enumerate(self.TABLE_COLS):
-                    value = row.get(key)
-                    self.table.setItem(index, column, QTableWidgetItem(str(value)))
+                self._append_table_row(row)
             self.profiles.update(profiles)
             self.last_csv = None
             draw_plots(self.plots, self.dataframe, self.profiles)
@@ -860,7 +864,9 @@ class CharacterizationPanel(QWidget):
             return
         try:
             df = pd.read_csv(path)
-            missing = set(CSV_COLUMNS) - set(df.columns)
+            # Camera-only runs have no spectral columns; HDX results need all of them.
+            required = CSV_COLUMNS if set(CSV_COLUMNS[1:]) & set(df.columns) else ["set_wavelength"]
+            missing = set(required) - set(df.columns)
             if missing:
                 raise ValueError(f"Missing columns: {', '.join(sorted(missing))}")
             if "direction" not in df:
@@ -868,7 +874,9 @@ class CharacterizationPanel(QWidget):
             self.rows = df.to_dict("records")
             self.profiles.clear()  # raw spectra are not stored in the CSV
             self.last_csv = Path(path)
-            self.run_dir = Path(path).parent
+            # <run>_summary.csv sits next to its run; older runs kept summary.csv inside the run folder
+            sibling = Path(path).parent / Path(path).name.removesuffix("_summary.csv")
+            self.run_dir = sibling if Path(path).name.endswith("_summary.csv") and sibling.is_dir() else Path(path).parent
             info_path = self.run_dir / "manifest.json"
             if not info_path.exists():
                 info_path = self.run_dir / "run.json"
@@ -883,11 +891,7 @@ class CharacterizationPanel(QWidget):
                                                         "Spectrometer": info.get("spectrometer", "unknown")})
             self.table.setRowCount(0)
             for res in self.rows:
-                r = self.table.rowCount()
-                self.table.insertRow(r)
-                for c, key in enumerate(self.TABLE_COLS):
-                    v = res.get(key)
-                    self.table.setItem(r, c, QTableWidgetItem(f"{v:.4f}" if isinstance(v, float) else str(v)))
+                self._append_table_row(res)
             draw_plots(self.plots, df, self.profiles)
             self._draw_camera_signal()
             self._show_summary()
@@ -932,7 +936,8 @@ class CharacterizationPanel(QWidget):
     def export_cube(self) -> Path | None:
         """ENVI cube from the run's verified RAW16 frames (forward scan); raw files stay untouched."""
         try:
-            hdr = export_envi(self.run_dir, self.run_dir.parent / f"{self.run_dir.name}_envi",
+            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")  # a new folder: earlier cubes are kept
+            hdr = export_envi(self.run_dir, self.run_dir.parent / f"{self.run_dir.name}_envi_{stamp}",
                               white_session=Path(self.white_path.text()) if self.white_path.text().strip() else None,
                               temperature_tolerance_c=self.temp_tolerance.value())
         except Exception as exc:

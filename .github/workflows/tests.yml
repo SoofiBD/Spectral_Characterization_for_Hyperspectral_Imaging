@@ -21,6 +21,7 @@ jobs:
       - run: python tests/test_scan.py
       - run: python tests/test_scan_preflight.py
       - run: python tests/test_hdx_recording.py
+      - run: python tests/test_hdx_usb.py
       - run: python tests/test_simulation.py
       - run: python tests/test_gui_safety.py
       - run: python tests/test_camera.py

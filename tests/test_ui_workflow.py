@@ -78,7 +78,8 @@ def main():
         assert progress[-1] == "" and any(p.startswith("Scan 1/3") for p in progress)
         assert cp.start_spin.isEnabled()
         assert win._page_state["scan"] == ("off", "")  # scan badge cleared after the run
-        assert "camera_file" not in (cp.run_dir / "summary.csv").read_text()
+        assert cp.last_csv == cp.run_dir.parent / f"{cp.run_dir.name}_summary.csv"
+        assert "camera_file" not in cp.last_csv.read_text() and not (cp.run_dir / "summary.csv").exists()
         print("camera scan views OK")
         win._closing = True
         win.close()
