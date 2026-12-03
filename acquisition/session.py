@@ -112,28 +112,43 @@ class Session:
 
 def load_verified(root: Path) -> tuple[dict, list[dict], list[str]]:
     """Read a session for re-analysis. Returns (manifest, points whose every raw file and every
-    reference they depend on verifies, problems). A run whose status is still "running" was
+    reference they depend on verifies, problems). A raw file may be on disk or, after
+    acquisition.archive, inside the run's checksummed archive.h5; read it with archive.load_raw. A run whose status is still "running" was
     interrupted; its verified points are usable, nothing resumes automatically."""
     manifest = json.loads((root / MANIFEST).read_text())
     if manifest.get("format_version") not in (2, FORMAT_VERSION):
         raise ValueError(f"Unsupported manifest version {manifest.get('format_version')}")
     problems = []
+    archive = None  # (archived records, problem), read only when a recorded file is not on disk
+
+    def check(rec: dict) -> str | None:
+        nonlocal archive
+        problem = _check_record(root, rec)
+        if problem is None or not problem.endswith(": missing"):
+            return problem
+        if archive is None:  # local import: the archive module itself uses load_verified
+            from acquisition.archive import archived_records
+            archive = archived_records(root)
+            if archive[1]:
+                problems.append(archive[1])
+        return None if archive[0].get(rec["file"]) == rec["sha256"] else problem
+
     bad_refs = set()
     for name, ref in manifest["references"].items():
-        if (p := _check_record(root, ref)) is not None:
+        if (p := check(ref)) is not None:
             problems.append(f"reference {name}: {p}")
             bad_refs.add(name)
     for rec in manifest.get("dark_exposures", []):
-        if (problem := _check_record(root, rec)) is not None:
+        if (problem := check(rec)) is not None:
             problems.append(f"dark exposure: {problem}")
     good = []
     for pt in manifest["points"]:
         point_problems = [p for key in ("hdx", "camera") if key in pt
-                          if (p := _check_record(root, pt[key])) is not None]
+                          if (p := check(pt[key])) is not None]
         point_problems += [f"depends on invalid reference {r}" for r in pt.get("references", [])
                            if r in bad_refs or r not in manifest["references"]]
         for rec in pt.get("hdx_exposures", []):
-            if (problem := _check_record(root, rec)) is not None:
+            if (problem := check(rec)) is not None:
                 point_problems.append(problem)
         if pt.get("status", "complete") != "complete":
             point_problems.append("partial point; recorded exposures retained for recovery")

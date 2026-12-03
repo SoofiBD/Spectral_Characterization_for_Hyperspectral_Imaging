@@ -88,7 +88,7 @@ class ASICameraClient:
         cmd = SIM_CAMD if simulate else [str(CAMD_EXE)]
         if not simulate and not CAMD_EXE.exists():
             raise CameraError(f"{CAMD_EXE} not found. Build it: cmake -S hsi/lamda_hsi -B "
-                              "hsi/lamda_hsi/build -DLAMDA_HSI_BUILD_GUI=OFF && "
+                              "hsi/lamda_hsi/build && "
                               "cmake --build hsi/lamda_hsi/build --target asi_camd")
         self.simulated = simulate
         self.log_path = Path(log_path) if log_path else None  # shown to the user when the camera is lost

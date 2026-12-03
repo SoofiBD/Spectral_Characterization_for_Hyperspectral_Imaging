@@ -18,11 +18,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist .venv\.deps_installed (
+REM The marker is a copy of requirements.txt: a changed requirements file reinstalls.
+fc /b requirements.txt .venv\.deps_installed >nul 2>&1
+if errorlevel 1 (
     echo Installing dependencies ...
     .venv\Scripts\python.exe -m pip install --upgrade pip
     .venv\Scripts\python.exe -m pip install -r requirements.txt || (pause & exit /b 1)
-    echo.> .venv\.deps_installed
+    copy /y requirements.txt .venv\.deps_installed >nul
 )
 
 .venv\Scripts\python.exe main.py %*

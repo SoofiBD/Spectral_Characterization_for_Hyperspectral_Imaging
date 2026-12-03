@@ -77,7 +77,8 @@ def test_single_point_end_to_end():
     h = read_envi_header(hdr)
     cam, settings = manifest["devices"]["camera"], manifest["camera_settings"]
     assert (h["samples"], h["lines"], h["bands"], h["data type"], h["interleave"]) == ("64", "32", "1", "4", "bsq")
-    assert h["cube version"] == "3" and h["units"] == "counts" and h["dark subtracted"] == "true"
+    assert h["cube version"] == "4" and h["units"] == "counts" and h["dark subtracted"] == "true"
+    assert h["dark source"] == "own"
     assert h["wavelength"] == ["500"] and h["band names"] == ["forward 500 nm"] and h["reported wavelength"] == ["500"]
     assert h["sensor type"] == cam["model"] and h["camera serial"] == cam["serial"] == "SIM0000"
     assert (int(h["exposure us"]), int(h["gain"]), int(h["offset"]), int(h["binning"])) == (
@@ -85,7 +86,7 @@ def test_single_point_end_to_end():
     assert [int(v) for v in h["camera roi"]] == settings["roi"] and h["camera format"] == "RAW16"
     assert int(h["adc bit depth"]) == cam["bit_depth"] and int(h["raw16 saturation"]) == cam["max_intensity"]
     info = json.loads((tmp / "cube" / "cube.json").read_text())
-    assert info["cube_version"] == "3" and h["manifest sha256"] == info["manifest_sha256"]
+    assert info["cube_version"] == "4" and h["manifest sha256"] == info["manifest_sha256"]
     assert info["camera"] == cam
     from analysis.cube_export import _text
     assert _text("run {a}\nb") == "run (a) b"  # braces/newlines would break the header syntax
@@ -587,6 +588,41 @@ def test_nm_scale_converts_commands_and_positions():
     mono.send_raw("goto:500")
     assert abs(mono.position_nm - 500) < 0.01
     assert sent == ["SET:402.348", "GOTO:809.553", "GOTO:505.97"], sent
+
+
+def test_envi_with_separate_dark_run():
+    """A scan without a dark uses a Take Dark run (same camera/settings) only when asked."""
+    from acquisition.camera_measurement import record_camera_frame
+    tmp = Path(tempfile.mkdtemp())
+    mono = MonochromatorController(SimulationState())
+    mono.connect("SIMULATED")
+    cam = ASICameraClient(simulate=True, log_path=tmp / "camera.log")
+    try:
+        sample = ScanCoordinator(mono, None, camera_params(stop=510, measure_dark=False), tmp / "sample", cam).run().root
+        cam.configure(CAMERA["exposure_us"], CAMERA["gain"], CAMERA["offset"], CAMERA["bin"], CAMERA["roi"])
+        dark = record_camera_frame(cam, tmp / "camera_dark_1", "camera_dark").root
+        cam.configure(CAMERA["exposure_us"] * 2, CAMERA["gain"], CAMERA["offset"], CAMERA["bin"], CAMERA["roi"])
+        other = record_camera_frame(cam, tmp / "camera_dark_2", "camera_dark").root
+    finally:
+        cam.close()
+    raw = export_envi(sample, tmp / "raw")
+    assert read_envi_header(raw)["dark subtracted"] == "false" and read_envi_header(raw)["dark source"] == "none"
+    hdr = export_envi(sample, tmp / "corrected", dark_session=dark)
+    h, info = read_envi_header(hdr), json.loads((hdr.parent / "cube.json").read_text())
+    assert h["dark subtracted"] == "true" and h["dark source"] == f"separate run {dark.name}"
+    assert info["dark_source"]["kind"] == "separate run" and info["dark_source"]["manifest"]["sha256"]
+    _, points, _ = load_verified(sample)
+    dark_frame = np.load(dark / "frame_0000.npy").astype(np.float32)
+    cube = np.fromfile(hdr.parent / "cube.raw", dtype="<f4").reshape(-1, *dark_frame.shape)
+    first = np.load(sample / sorted(points, key=lambda p: p["target_nm"])[0]["camera"]["file"])
+    assert np.array_equal(cube[0], first.astype(np.float32) - dark_frame)
+    for bad, why in ((other, "settings"), (sample, "camera dark")):
+        try:
+            export_envi(sample, tmp / f"bad_{bad.name}", dark_session=bad)
+            raise AssertionError("mismatched dark accepted: " + bad.name)
+        except ValueError as exc:
+            assert why in str(exc), exc
+    print("ENVI with a separate Take Dark run: subtraction, provenance and mismatch checks OK")
 
 
 def test_peak_search_window_and_saturated_summary():

@@ -68,12 +68,14 @@ as described in that guide. SDK libraries and local builds are excluded from Git
 
 Measurements are written under `data/`, including a `manifest.json`, full wavelength axes,
 individual raw exposures and applicable reference files. Derived reports are written under `reports/`.
+Finished runs can be packed losslessly into one HDF5 file (`python -m acquisition.archive <run>`);
+analysis reads archived and unarchived runs alike. See [validation](docs/VALIDATION.md#archiving-finished-runs-lossless).
 These directories are local and excluded from version control. No private measurement data is required
 for simulation or normal CI checks.
 
 **Abort prevents subsequent work; it does not physically stop an active monochromator move.**
 `SET` changes the declared position without motion; `HOME` and `RESET` move the instrument.
-Never run the legacy ImGui controller alongside the Python application on the same devices.
+Never run another camera or monochromator program (such as the old ImGui controller) alongside this application.
 
 ## Tests and validation
 
@@ -82,18 +84,17 @@ python tests/test_scan.py
 QT_QPA_PLATFORM=offscreen python tests/test_scan_preflight.py
 QT_QPA_PLATFORM=offscreen python tests/test_hdx_recording.py
 python tests/test_hdx_usb.py
+python tests/test_archive.py
 QT_QPA_PLATFORM=offscreen python tests/test_gui_safety.py
 QT_QPA_PLATFORM=offscreen python tests/test_simulation.py
 QT_QPA_PLATFORM=offscreen python tests/test_camera.py
 QT_QPA_PLATFORM=offscreen python tests/test_camera_review.py
 QT_QPA_PLATFORM=offscreen python tests/test_ui_workflow.py
 python tests/test_camd.py
-python tests/test_legacy_data.py
 ```
 
 Use the environment's Python on Windows and set `QT_QPA_PLATFORM=offscreen` through the shell's
 environment-variable syntax. The C++ test needs a C++17 compiler and uses a fake SDK, not a camera.
-The historical integrity test skips when private measurement files are absent.
 
 Automated tests use simulated devices and a fake camera SDK. They do not validate physical
 scan timing, USB stability or calibration. Full camera/monochromator scans and the dark/white

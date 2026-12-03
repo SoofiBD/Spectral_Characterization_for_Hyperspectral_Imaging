@@ -823,10 +823,28 @@ class CharacterizationPanel(QWidget):
         if path is None:
             return
         white = self.white_path.text().strip()
+        chosen, dark = self._separate_dark(path, "show raw counts without dark subtraction")
+        if not chosen:
+            return
         try:
-            CameraReview(path, self, self.temp_tolerance.value(), Path(white) if white else None).exec()
+            CameraReview(path, self, self.temp_tolerance.value(), Path(white) if white else None, dark).exec()
         except Exception as exc:
             QMessageBox.critical(self, "Cannot review camera scan", str(exc))
+
+    def _separate_dark(self, run: Path, without: str) -> tuple[bool, Path | None]:
+        """For a run without its own camera dark, offer a separately recorded dark run.
+        Returns (go on, dark run or None); (False, None) when the operator cancels the choice."""
+        try:
+            has_dark = "camera_dark" in json.loads((Path(run) / "manifest.json").read_text()).get("references", {})
+        except (OSError, ValueError):
+            return True, None  # unreadable manifest: the review/export reports the actual error
+        if has_dark or QMessageBox.question(
+                self, "No camera dark", "This run has no camera dark. Use a separately recorded dark "
+                f"(Camera tab → Take Dark, same settings)?\n\nNo: {without}.") != QMessageBox.Yes:
+            return True, None
+        dark = RunPicker.choose(self.data_dir, self, kind="camera_dark", title="Choose camera dark run",
+                                camera_only=False)
+        return dark is not None, dark
 
     def load_run(self):
         path = QFileDialog.getExistingDirectory(self, "Open verified run", str(self.data_dir))
@@ -935,11 +953,14 @@ class CharacterizationPanel(QWidget):
 
     def export_cube(self) -> Path | None:
         """ENVI cube from the run's verified RAW16 frames (forward scan); raw files stay untouched."""
+        chosen, dark = self._separate_dark(self.run_dir, "export raw counts without dark subtraction")
+        if not chosen:
+            return None
         try:
             stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")  # a new folder: earlier cubes are kept
             hdr = export_envi(self.run_dir, self.run_dir.parent / f"{self.run_dir.name}_envi_{stamp}",
                               white_session=Path(self.white_path.text()) if self.white_path.text().strip() else None,
-                              temperature_tolerance_c=self.temp_tolerance.value())
+                              temperature_tolerance_c=self.temp_tolerance.value(), dark_session=dark)
         except Exception as exc:
             self.log_message.emit(f"ENVI export failed: {exc}")
             QMessageBox.critical(self, "ENVI export failed", str(exc))

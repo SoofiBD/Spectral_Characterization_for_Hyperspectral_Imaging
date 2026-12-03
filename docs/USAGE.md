@@ -92,9 +92,12 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    the camera offers them. The application never changes these controls; high-speed mode or a flip is
    highlighted because it changes the ADC depth or the frame geometry.
    **Stop Live** returns immediately; the current exposure finishes in the background (closing the
-   window aborts it). **Save Raw Frame** is the only way the tab writes data: the next RAW16 frame goes
-   to `data/camera_frame_<timestamp>/` (`frame_0000.npy` + `manifest.json` with device identity,
-   applied settings, UTC times, shape, dtype, size and SHA-256). Disconnect removes the preview folder.
+   window aborts it). **Save Raw Frame** and **Take Dark…** are the only ways the tab writes data: the next
+   RAW16 frame goes to `data/camera_frame_<timestamp>/` (`frame_0000.npy` + `manifest.json` with device
+   identity, applied settings, UTC times, shape, dtype, size and SHA-256). **Take Dark…** (real camera: asks
+   you to block all light first) records one frame the same way into `data/camera_dark_<timestamp>/`
+   with kind `camera_dark`; use it in **Review ROI…** for scans taken without a dark, with the same
+   settings. Disconnect removes the preview folder.
    If the camera process ends (USB unplugged, driver crash, abort), the tab releases it and asks to reconnect.
 2. **Monochromator tab:** pick the COM port and click Connect. From here you can send GOTO, HOME,
    RESET, SET, POS and STATUS, type manual commands, and see the command history and the timestamped
@@ -138,14 +141,19 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      timestamps and the SHA-256 of every raw file. Every HDX exposure is written and recorded immediately, followed by the per-point aggregate
      and camera frame. Completed and partial points survive interruption; raw paths cannot be overwritten.
    * **ENVI Cube** writes `data/run_<timestamp>_envi_<stamp>/cube.hdr|raw|json` (a new folder per export; float32 BSQ,
-     forward points, camera dark subtracted) from the verified raw frames. `cube.hdr` (cube version 3)
-     also lists band names, reported wavelengths, units, direction, dark/white status, camera model,
+     forward points, camera dark subtracted) from the verified raw frames. For a run without its own
+     dark it offers a separate **Take Dark…** run (same checks as in the review) or raw counts.
+     `cube.hdr` (cube version 4) also lists band names, reported wavelengths, units, direction, dark
+     source (own / separate run / none), dark/white status, camera model,
      serial, SDK, exposure, gain, offset, binning, ROI, ADC bit depth, RAW16 saturation level and the
      manifest SHA-256, all copied from the verified manifest; `cube.json` keeps the full records.
      `analysis.cube_export.read_envi_header` reads it back.
    * **Review ROI…** picks a run from a table of `data/` (status, kind, channels, range,
-     camera dark; Browse… for other folders) and opens a read-only review: all frames on one common
-     display scale, two regions A/B (in full-resolution pixels of the stored frame), their
+     camera dark; Browse… for other folders) and opens a read-only review. A run without its own camera
+     dark can use a separate dark run (Camera tab → **Take Dark…**: same camera, settings and exposure,
+     temperature within ΔT) or be shown as raw counts without dark subtraction; white correction needs
+     darks for both runs. The review shows all frames on one common display scale at full resolution
+     (zoom with the mouse wheel to see single pixels), two regions A/B (in pixels of the stored frame), their
      dark-subtracted means ± standard error and A/B versus set wavelength for forward and backward
      points. Saturated pixels inside a region, a denominator below 3 standard errors and an unknown
      saturation level are flagged; forward/backward differences are matched by set wavelength.
@@ -158,7 +166,10 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      when complete. The standard error is pixel scatter within one frame, not repeat-measurement
      noise. Pointing at the image reads the stored pixel (raw, dark, signal, saturation and sensor
      position); clicking plots that pixel's dark-subtracted (or white-corrected) spectrum in grey,
-     with saturated points in red. A single pixel has no uncertainty estimate.
+     with saturated points in red. **Export pixel spectrum…** saves it as
+     `data/run_<timestamp>_pixel_x<x>_y<y>_<stamp>.csv` (set/reported wavelength, signal, saturation,
+     reflectance in white mode, frame and sensor position, dark source). A single pixel has no
+     uncertainty estimate.
    * **PDF Report** writes `reports/spectral_report_<timestamp>.pdf`, with the plot PNGs in
      `reports/plots/`.
    * **Load CSV…** reloads earlier results so you can re-plot them or build a new report.
@@ -187,14 +198,14 @@ The ASI SDK runs in a separate C++ process, `hsi/lamda_hsi/build/asi_camd`, whic
 directly into the session folder (or the preview temp folder). One process is the only owner of the
 camera: the Camera tab's live view and a scan never use it at the same time. Build it once (macOS needs `brew install libusb pkg-config cmake`):
 ```bash
-cmake -S hsi/lamda_hsi -B hsi/lamda_hsi/build -DLAMDA_HSI_BUILD_GUI=OFF
+cmake -S hsi/lamda_hsi -B hsi/lamda_hsi/build
 cmake --build hsi/lamda_hsi/build --target asi_camd
 ```
 The Python client requires protocol version 3 (USB path in `READY`, read-only `controls` in the
 `CONFIG` reply); rebuild `asi_camd` after updating. In simulation mode `devices/sim_camd.py` speaks the
-same protocol. The old ImGui app
-(`hsi/lamda_hsi`, built with `LAMDA_HSI_BUILD_GUI=ON`) opens the monochromator serial port
-itself: never run it while this application is connected.
+same protocol. Other programs that open the camera or the monochromator port (for example the old
+ImGui controller from the separate `lamda_hsi` repository) must not run while this application is
+connected.
 
 ## Serial protocol (9600 baud by default, selectable in the GUI; `\n` terminated)
 | Command | Responses |
@@ -252,10 +263,11 @@ analysis/roi_analysis.py      two-region camera analysis, presets, run list (Qt-
 gui/camera_review.py          run picker + read-only camera ROI review dialog
 acquisition/coordinator.py    scan state machine (single monochromator owner)
 acquisition/session.py        session folder, manifest, checksum verification
+acquisition/archive.py        lossless HDF5 archive of finished runs + reader used by analysis
 devices/asi_camera.py         asi_camd client (process, pipe protocol, abort)
 devices/sim_camd.py           simulated camera process
 hsi/lamda_hsi/src/asi_camd.cpp  C++ camera process (ASI SDK)
-hsi/lamda_hsi/                legacy C++ HSI app (ImGui), kept as a fallback
+hsi/lamda_hsi/                asi_camd build (CMake), ZWO SDK header and docs
 tests/test_simulation.py      headless end-to-end test
 tests/test_scan.py            coordinator: timeout, position, abort, recovery, calibration
 ```
@@ -295,5 +307,4 @@ missing references, checksum errors and unrecorded files are reported; originals
 It does not substitute current device identities or GUI settings into historical reports.
 
 For dark/white correction, temperature limits, all test commands, and the remaining physical-device
-acceptance work, read [validation and operational limits](VALIDATION.md). Historical measurement
-checksums are stored in `tests/legacy_npz_sha256.json`; the measurements themselves stay outside Git.
+acceptance work, read [validation and operational limits](VALIDATION.md).

@@ -1,9 +1,9 @@
-# ASI camera process and legacy controller
+# ASI camera process
 
 The Python application uses `asi_camd`, a C++17 process wrapping the ZWO ASI SDK.
 It controls the camera only. Scan motion belongs to `acquisition/coordinator.py`.
-The older ImGui controller is kept here for reference and is excluded from the default build.
-**Do not run it alongside the Python application on the same devices.**
+The older ImGui controller was removed from this repository; its features are compared in
+[the legacy feature plan](../../docs/LEGACY_FEATURE_PLAN.md).
 
 ## Build the camera process
 
@@ -22,7 +22,7 @@ For example, Apple Silicon uses `lib/mac_arm64/libASICamera2.a` and Linux x86_64
 uses `lib/x64/libASICamera2.so`. Runtime libraries are not included in Git.
 
 ```sh
-cmake -S . -B build -DLAMDA_HSI_BUILD_GUI=OFF
+cmake -S . -B build
 cmake --build build --target asi_camd -j
 ```
 
@@ -41,15 +41,4 @@ Dark and sample settings, exposure and frame shape must match.
 
 - `src/asi_camd.cpp`: command protocol used by the Python client.
 - `src/camera.h`, `src/camera.cpp`: ASI SDK wrapper.
-- `src/main.cpp`, `src/gui.*`, `src/capture_thread.*`: legacy ImGui application and preview.
-- `src/calibration.*`, `src/cube.*`, `src/image_writer.*`: legacy calibration and TIFF/FITS/ENVI output.
-- `src/monochromator.*`, `src/serial_port.*`: legacy serial controller.
 - `ASI_linux_mac_SDK_V1.41/`: vendor header, examples, documentation and license.
-
-## Legacy GUI
-
-To build the archived controller, configure with `-DLAMDA_HSI_BUILD_GUI=ON` and
-build the `lamda_hsi` target. This downloads GLFW, Dear ImGui, ImPlot and stb using
-CMake FetchContent. On Linux it also requires OpenGL and X11 development packages.
-The legacy controller writes TIFF bands and ENVI cubes under `captures/`; these
-are separate from the Python application's manifest-based sessions.

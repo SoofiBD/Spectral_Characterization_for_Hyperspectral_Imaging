@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, Q
 from analysis.spectral_analysis import analyze_spectrum
 from analysis.session_analysis import load_results
 from acquisition.session import load_verified
+from acquisition.archive import load_raw
 from acquisition.hdx_measurement import record_measurement, store_dark
 from devices.ocean_hdx import OceanHDXController
 from gui.widgets import IntSpinBox, NumberSpinBox, commit_spinboxes, hint, set_role, side_column
@@ -328,8 +329,8 @@ class HDXPanel(QWidget):
                 ref = manifest["references"].get("hdx_dark")
                 if not ref or problems:
                     raise ValueError("No complete verified HDX measurement: " + "; ".join(problems))
-                with np.load(root / ref["file"], allow_pickle=False) as data:
-                    self.show_spectrum(data["wavelength_nm"], data["mean_raw"])
+                data = load_raw(root, ref["file"])
+                self.show_spectrum(data["wavelength_nm"], data["mean_raw"])
             self.run_dir = root
             self.saved_lbl.setText("Saved measurement opened. Use Open Saved Folder to view the files.")
             self.saved_lbl.setToolTip(str(root))
@@ -355,14 +356,14 @@ class HDXPanel(QWidget):
                         device["simulated"] != self.ctrl.is_simulated or
                         ref["integration_ms"] != self.ctrl.integration_time_ms):
                     raise ValueError("Dark requires the same device and integration time")
-                with np.load(Path(path) / ref["file"], allow_pickle=False) as data:
-                    wl, raw, mean = data["wavelength_nm"], data["raw_scans"], data["mean_raw"]
-                    if (not np.array_equal(wl, self.ctrl.wavelengths) or raw.ndim != 2 or
-                            raw.shape != (ref["n_scans"], wl.size) or raw.shape[0] < 1 or
-                            mean.shape != wl.shape or not np.all(np.isfinite(raw)) or
-                            not np.allclose(raw.mean(axis=0), mean)):
-                        raise ValueError("Invalid dark arrays or wavelength axis")
-                    store_dark(self.ctrl, raw.copy(), ref["captured_utc"])  # integration checked above
+                data = load_raw(Path(path), ref["file"])
+                wl, raw, mean = data["wavelength_nm"], data["raw_scans"], data["mean_raw"]
+                if (not np.array_equal(wl, self.ctrl.wavelengths) or raw.ndim != 2 or
+                        raw.shape != (ref["n_scans"], wl.size) or raw.shape[0] < 1 or
+                        mean.shape != wl.shape or not np.all(np.isfinite(raw)) or
+                        not np.allclose(raw.mean(axis=0), mean)):
+                    raise ValueError("Invalid dark arrays or wavelength axis")
+                store_dark(self.ctrl, raw.copy(), ref["captured_utc"])  # integration checked above
             self.log_message.emit(f"Verified dark loaded from {path}")
             self._update_state()
         except Exception as exc:

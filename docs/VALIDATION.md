@@ -7,13 +7,13 @@
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_scan_preflight.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_hdx_recording.py
 .venv/bin/python tests/test_hdx_usb.py
+.venv/bin/python tests/test_archive.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_simulation.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_gui_safety.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_camera.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_camera_review.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui_workflow.py
 .venv/bin/python tests/test_camd.py
-.venv/bin/python tests/test_legacy_data.py
 ```
 
 `test_camd.py` compiles the production C++ daemon and camera wrapper with a **test-only SDK**.
@@ -32,13 +32,6 @@ camera handover (no overlapping commands), camera + simulated Arduino scans with
 loss and closing during a long exposure.
 These do not prove mechanical timing, USB stability or optical calibration on physical devices.
 
-## Historical data
-
-`tests/legacy_npz_sha256.json` records the 91 existing NPZ files at the October 12 review baseline.
-This baseline detects changes to those files; it does not verify earlier backups.
-The files remain private and outside Git. The integrity test skips when the private runs are absent.
-Do not regenerate the baseline to make a failed integrity test pass.
-
 ## Storage and recovery
 
 Use a local filesystem supporting atomic rename and hard links (APFS, ext4, NTFS). Network mounts,
@@ -49,6 +42,26 @@ points are reanalyzed; partial points and unrecorded files are listed separately
 No motor movement, automatic resume, raw rewrite or automatic trust of orphan files occurs.
 CSV/PDF/ENVI exports are derived artifacts. Keep them outside the source run when recovering data.
 
+## Archiving finished runs (lossless)
+
+Scans write one uncompressed file per exposure; this is fastest and safest during acquisition.
+A finished run can then be packed into one compressed file:
+
+```sh
+.venv/bin/python -m acquisition.archive data/run_<timestamp>                    # keep the originals
+.venv/bin/python -m acquisition.archive data/run_<timestamp> --remove-originals  # free the space
+```
+
+Every file recorded in `manifest.json` is copied into `<run>/archive.h5` (HDF5, gzip + byte shuffle,
+camera frames in 512×512 tiles; readable by h5py, MATLAB, IDL and other HDF5 tools; the manifest is
+embedded too). The archive is read back and every array is compared with its original (type, shape,
+every value) before anything is removed; `manifest.json` is not changed. `archive.json` records the
+archive's SHA-256 and the manifest entries it holds. Only finished runs that verify completely are
+archived. Open Run, ROI review, ENVI, white spectra and HDX dark loading read archived runs exactly
+like unarchived ones (`tests/test_archive.py` compares every result before and after archiving).
+A changed or damaged archive fails verification and none of its points are analysed.
+Keep backups of the archive like any raw data; derived exports can always be regenerated from it.
+
 ## Dark and white references
 
 Take dark frames with **all optical inputs physically blocked**. ASI533 has no mechanical shutter.
@@ -57,6 +70,11 @@ settings, array shape, exposure or temperature difference above the selected lim
 2 °C tolerance is an editable software policy, not a validated sensor noise specification.
 If temperature telemetry is unavailable for either frame, temperature matching cannot be checked;
 null telemetry remains in the manifest. Cooling control/stability is not automated.
+A camera dark is optional during a scan. A separately recorded dark (Camera tab → Take Dark) is used
+in the ROI review and the ENVI export only for a run without its own dark, and only when camera identity, settings,
+exposure and frame shape match and the temperature difference is within the limit. Without any dark
+the review and the ENVI cube hold raw counts (camera offset and dark current included; `dark source =
+none` in the header) and white correction is refused.
 
 For camera white correction, acquire a separate scan with **This scan measures a white reference**
 selected, dark measurement enabled, and a uniform white standard in the same measurement geometry.
@@ -81,7 +99,7 @@ radiometric calibration.
 4. Run a short forward/backward scan; test cancellation and reconnect without assuming motor stop.
 5. Repeat these checks for each new physical device/driver before scientific measurements.
 
-The legacy ImGui application is archived and excluded from the default build. Its serial driver now
-shares the advisory exclusive lock with Python, but unrelated third-party applications may ignore
-that lock. Simultaneous HDX/camera exposure remains intentionally disabled until hardware timing is
+The legacy ImGui application was removed from this repository. The monochromator port is opened
+with an advisory exclusive lock, but other applications (including old copies of the ImGui
+controller) may ignore it. Simultaneous HDX/camera exposure remains intentionally disabled until hardware timing is
 measured. Do not declare the physical system validated from simulation results alone.

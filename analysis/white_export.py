@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import numpy as np
+from acquisition.archive import load_raw
 from acquisition.session import load_verified, save_spectra, file_record, utc_now
 
 
@@ -9,12 +10,12 @@ def _corrected(root, manifest, point):
     ref = manifest['references'].get('hdx_dark')
     if ref is None or 'hdx_dark' not in point.get('references', []):
         raise ValueError('White correction requires a matched spectrometer dark for both runs')
-    with np.load(root / point['hdx']['file'], allow_pickle=False) as z:
-        axis, scans = z['wavelength_nm'], z['raw_scans']
-    with np.load(root / ref['file'], allow_pickle=False) as z:
-        if not np.array_equal(axis, z['wavelength_nm']) or z['mean_raw'].shape != axis.shape:
-            raise ValueError('Spectrometer dark wavelength axis/shape mismatch')
-        dark = z['mean_raw']
+    z = load_raw(root, point['hdx']['file'])
+    axis, scans = z['wavelength_nm'], z['raw_scans']
+    z = load_raw(root, ref['file'])
+    if not np.array_equal(axis, z['wavelength_nm']) or z['mean_raw'].shape != axis.shape:
+        raise ValueError('Spectrometer dark wavelength axis/shape mismatch')
+    dark = z['mean_raw']
     if ref['integration_ms'] != point['hdx']['integration_ms']:
         raise ValueError('Spectrometer dark integration mismatch')
     return axis, scans.mean(axis=0) - dark, scans

@@ -1,6 +1,6 @@
 # Legacy ImGui features: analysis and measurement plan
 
-The archived ImGui application (`lamda_hsi`) offered camera setters and calibration features that
+The old ImGui application (separate `lamda_hsi` repository, removed from this one) offered camera setters and calibration features that
 this application deliberately does not port as code. Its formulas are not reused: its calibration
 applied masters without checking that they matched the frames, floored flat denominators at 1e-6 and
 clipped calibrated band TIFFs to uint16. Each item below needs a measurement design and operator-run
@@ -9,7 +9,7 @@ raw files are never modified, one `asi_camd` process owns the camera, and `acqui
 alone moves the monochromator during a scan.
 
 Already ported (display, analysis or read-only): live histogram and display levels, pixel readout
-with sensor coordinates, pixel spectrum in the review, ENVI header metadata (cube version 3), USB path
+with sensor coordinates, pixel spectrum in the review, ENVI header metadata (cube version 4), USB path
 and read-only SDK control telemetry (protocol 3).
 
 ## USB diagnosis (no automatic recovery)

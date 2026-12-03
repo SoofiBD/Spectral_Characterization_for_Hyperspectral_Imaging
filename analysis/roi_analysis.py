@@ -21,8 +21,9 @@ from pathlib import Path
 
 import numpy as np
 
+from acquisition.archive import load_raw
 from acquisition.session import MANIFEST, file_record, load_verified, utc_now
-from analysis.cube_export import _settings, _temperature
+from analysis.cube_export import _settings, _temperature, session_dark
 
 ROI_VERSION = "1"
 MIN_SNR = 3.0          # a denominator below MIN_SNR standard errors gives no ratio
@@ -40,6 +41,7 @@ class CameraRun:
     frames: list[np.ndarray]
     max_intensity: float | None
     temperature_tolerance_c: float
+    dark_source: dict  # {"kind": "own" | "separate run" | "none", ...}
     shape: tuple[int, int] = field(init=False)
 
     def __post_init__(self):
@@ -49,13 +51,19 @@ class CameraRun:
     def kind(self) -> str:
         return self.manifest.get("parameters", {}).get("kind", "sample")
 
+    @property
+    def has_dark(self) -> bool:
+        return self.dark_source["kind"] != "none"
+
     def geometry(self) -> dict:
         settings = self.manifest["camera_settings"]
         return {"shape": list(self.shape), **{k: settings.get(k) for k in GEOMETRY_KEYS}}
 
 
-def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0) -> CameraRun:
-    """Verified camera points of a run plus its dark; refuses any dark that does not match."""
+def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root: Path | None = None) -> CameraRun:
+    """Verified camera points of a run plus its dark; refuses any dark that does not match.
+    The dark is the run's own camera_dark, else a separately recorded dark run (dark_root), else
+    none: then signals are raw counts (dark_source kind "none") and white correction is refused."""
     if not math.isfinite(temperature_tolerance_c) or temperature_tolerance_c < 0:
         raise ValueError("Invalid reference temperature tolerance")
     root = Path(root).resolve()
@@ -65,34 +73,32 @@ def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0) -> CameraR
     points = [p for p in verified if "camera" in p]
     if not points:
         raise ValueError("No verified camera frames in this run; check the manifest and recovery warnings")
-    ref = manifest.get("references", {}).get("camera_dark")
-    if not ref:
-        raise ValueError("ROI analysis requires a camera dark recorded with the run")
-    dark = np.load(root / ref["file"], mmap_mode="r", allow_pickle=False)
-    if dark.dtype != np.uint16 or dark.ndim != 2:
-        raise ValueError("Camera dark must be a 2D RAW16 uint16 array")
     session = _settings(manifest["camera_settings"])
-    if _settings(ref.get("settings", manifest["camera_settings"])) != session:
-        raise ValueError("Camera dark settings do not match the session")
+    dark, ref, source = session_dark(root, manifest, dark_root)  # same rules as the ENVI export
     frames = []
     for point in points:
         cam = point["camera"]
         label = f"frame {point['index']} ({point['target_nm']:g} nm {point['direction']})"
-        if "references" in point and "camera_dark" not in point["references"]:
+        if source["kind"] == "own" and "references" in point and "camera_dark" not in point["references"]:
             raise ValueError(f"{label} was recorded before the camera dark")
         if _settings(cam.get("settings", manifest["camera_settings"])) != session:
             raise ValueError(f"{label}: settings do not match the session")
-        if cam["exposure_us"] != ref["exposure_us"]:
-            raise ValueError(f"{label}: exposure does not match the dark")
-        _temperature(ref.get("temperature_c"), cam.get("temperature_c"), temperature_tolerance_c)
-        frame = np.load(root / cam["file"], mmap_mode="r", allow_pickle=False)
-        if frame.dtype != np.uint16 or frame.shape != dark.shape:
-            raise ValueError(f"{label}: shape/dtype does not match the dark")
+        frame = load_raw(root, cam["file"], lazy=True)  # memory-mapped or tile-wise from the archive
+        if frame.dtype != np.uint16 or frame.ndim != 2 or (frames and frame.shape != frames[0].shape):
+            raise ValueError(f"{label}: frame must be 2D RAW16 with the run's shape")
+        if dark is not None:
+            if cam["exposure_us"] != ref["exposure_us"]:
+                raise ValueError(f"{label}: exposure does not match the dark")
+            _temperature(ref.get("temperature_c"), cam.get("temperature_c"), temperature_tolerance_c)
+            if frame.shape != dark.shape:
+                raise ValueError(f"{label}: shape/dtype does not match the dark")
         frames.append(frame)
+    if dark is None:  # no dark: subtract zero, signals are raw counts
+        dark = np.zeros(frames[0].shape, dtype=np.uint16)
     maximum = manifest.get("devices", {}).get("camera", {}).get("max_intensity")
     if maximum is not None and (not np.isfinite(maximum) or not 0 < maximum <= 65535):
         maximum = None
-    return CameraRun(root, manifest, points, problems, dark, frames, maximum, temperature_tolerance_c)
+    return CameraRun(root, manifest, points, problems, dark, frames, maximum, temperature_tolerance_c, source)
 
 
 def check_boxes(boxes, shape) -> tuple[Box, Box]:
@@ -224,8 +230,8 @@ def pixel_spectrum(run: CameraRun, x: int, y: int, white: CameraRun | None = Non
     rows = []
     for point, frame in zip(run.points, run.frames):
         s = region_stats(frame, run.dark, box, run.max_intensity)
-        row = {"direction": point["direction"], "target_nm": point["target_nm"], "signal": s["mean"],
-               "saturated": s["saturated"]}
+        row = {"direction": point["direction"], "target_nm": point["target_nm"],
+               "reported_nm": point.get("reported_nm"), "signal": s["mean"], "saturated": s["saturated"]}
         if white is not None:
             wframe = lookup.get((point["direction"], point["target_nm"]))
             if wframe is None:
@@ -235,6 +241,27 @@ def pixel_spectrum(run: CameraRun, x: int, y: int, white: CameraRun | None = Non
             row["reflectance"] = s["mean"] / ws["mean"] if ok else float("nan")
         rows.append(row)
     return rows
+
+
+def export_pixel(run: CameraRun, x: int, y: int, path: Path, white: CameraRun | None = None) -> Path:
+    """Write one pixel's spectrum (pixel_spectrum rows) as CSV to a new file outside the runs."""
+    path = Path(path).resolve()
+    sources = [run.root] + ([white.root] if white else [])
+    if run.dark_source["kind"] == "separate run":
+        sources.append(Path(run.dark_source["session"]))
+    if any(p in path.parents for p in sources):
+        raise ValueError("Export file must be outside acquisition directories")
+    if path.exists():
+        raise FileExistsError(f"{path} already exists")
+    sensor = sensor_pixel(run.manifest["camera_settings"], run.shape, x, y)
+    info = {"frame_x": x, "frame_y": y, "sensor_x": sensor[0] if sensor else None,
+            "sensor_y": sensor[1] if sensor else None, "bin": sensor[2] if sensor else None,
+            "dark": run.dark_source["kind"], "session": run.root.name}
+    rows = [{**r, **info} for r in pixel_spectrum(run, x, y, white)]
+    tmp = path.with_name(f".{path.name}.partial")
+    _csv(tmp, rows)
+    os.replace(tmp, path)
+    return path
 
 
 def forward_backward(rows: list[dict], key: str = "ratio_a_b") -> list[dict]:
@@ -275,6 +302,8 @@ def check_white(run: CameraRun, white: CameraRun):
     """Same rules as the ENVI export: complete verified white run, same camera, same settings."""
     if white.root == run.root:
         raise ValueError("The white reference must be a different run")
+    if not run.has_dark or not white.has_dark:
+        raise ValueError("White correction needs a camera dark for both the sample and the white run")
     if white.problems or white.manifest["status"] != "complete" or white.kind != "white":
         raise ValueError("White reference must be a complete, verified white-reference run")
     if _settings(white.manifest["camera_settings"]) != _settings(run.manifest["camera_settings"]):
@@ -339,7 +368,8 @@ def export(run: CameraRun, boxes, out_dir: Path, white: CameraRun | None = None,
             "roi_version": ROI_VERSION, "created_utc": utc_now(),
             "units": ("dark-subtracted stored RAW16 counts per pixel; *_reflectance = sample/white "
                       "(both dark-subtracted, same boxes)") if white else
-                     "dark-subtracted stored RAW16 counts per pixel; no white correction",
+                     ("dark-subtracted" if run.has_dark else "raw (no dark subtracted)")
+                     + " stored RAW16 counts per pixel; no white correction",
             "box_convention": "frame[y0:y1, x0:x1] of the stored frame array (after binning/sensor ROI)",
             "uncertainty": ("*_sem = pixel scatter / sqrt(n) within the region of one frame; ratio errors by "
                             f"first-order propagation; ratio is NaN when the denominator < {MIN_SNR:g} sem"),
@@ -370,7 +400,7 @@ def _provenance(run: CameraRun) -> dict:
     m = run.manifest
     return {"session": str(run.root), "manifest": file_record(run.root, MANIFEST), "status": m["status"],
             "kind": run.kind, "camera": m["devices"].get("camera"), "camera_settings": m["camera_settings"],
-            "dark_reference": m["references"]["camera_dark"], "max_intensity": run.max_intensity,
+            "dark_source": run.dark_source, "max_intensity": run.max_intensity,
             "frames": [{"index": p["index"], "direction": p["direction"], "target_nm": p["target_nm"],
                         "file": p["camera"]["file"], "sha256": p["camera"]["sha256"]} for p in run.points],
             "excluded_problems": run.problems}

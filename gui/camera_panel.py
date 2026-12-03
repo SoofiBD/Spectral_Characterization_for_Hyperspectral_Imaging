@@ -19,7 +19,8 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+                               QLabel, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout,
+                               QWidget)
 
 from acquisition.camera_measurement import record_camera_frame
 from analysis.roi_analysis import describe_pixel
@@ -47,7 +48,7 @@ class CameraLiveThread(QThread):
         self._lock = threading.Lock()
         self._latest = None
         self._settings = settings  # applied before the first preview frame
-        self._save_root: Path | None = None
+        self._save_root: tuple[Path, str] | None = None  # (folder, frame kind)
         self.frames = 0
 
     def stop(self):
@@ -57,9 +58,9 @@ class CameraLiveThread(QThread):
         with self._lock:
             self._settings = settings
 
-    def request_save(self, root: Path):
+    def request_save(self, root: Path, kind: str = "camera_frame"):
         with self._lock:
-            self._save_root = root
+            self._save_root = (root, kind)
 
     def take_latest(self):
         with self._lock:
@@ -76,15 +77,15 @@ class CameraLiveThread(QThread):
                     self.applied.emit(self.client.configure(*settings))
                 if save is not None:
                     try:
-                        session = record_camera_frame(self.client, save)
+                        session = record_camera_frame(self.client, *save)
                     except CameraError:
                         raise
                     except Exception as exc:  # e.g. disk full: preview continues, nothing is overwritten
                         self.save_failed.emit(str(exc))
                         continue
                     meta = session.manifest["points"][0]["camera"]
-                    frame = np.load(save / meta["file"], allow_pickle=False)
-                    self.saved.emit(str(save))
+                    frame = np.load(session.root / meta["file"], allow_pickle=False)
+                    self.saved.emit(str(session.root))
                 else:
                     path = self.preview_dir / f"preview_{self.frames:06d}.npy"
                     try:
@@ -204,12 +205,16 @@ class CameraPanel(QWidget):
         self.save_btn = QPushButton("●  Save Raw Frame")
         self.save_btn.setToolTip("Records the next RAW16 frame with the applied settings into "
                                  "data/camera_frame_<time>/ (Ctrl+S)")
+        self.dark_btn = QPushButton("Take Dark…")
+        self.dark_btn.setToolTip("Records one dark frame with the applied settings into data/camera_dark_<time>/. "
+                                 "Block all light first (the ASI533 has no shutter). Use it in Review ROI for "
+                                 "runs recorded without a dark, with the same settings.")
         self.folder_btn = QPushButton("Open Saved Folder")
         self.auto_chk = QCheckBox("Auto contrast", checked=True)
         self.auto_chk.setToolTip("Display scaling only; the recorded RAW16 data is never changed. Untick to set "
                                  "the black/white levels by dragging the histogram region.")
         bar = QHBoxLayout()
-        for w in (self.live_btn, self.save_btn, self.folder_btn):
+        for w in (self.live_btn, self.save_btn, self.dark_btn, self.folder_btn):
             bar.addWidget(w)
         bar.addStretch(1)
         bar.addWidget(self.auto_chk)
@@ -270,7 +275,8 @@ class CameraPanel(QWidget):
         self.apply_btn.clicked.connect(self._apply)
         self.live_btn.toggled.connect(self._toggle_live)
         self.auto_chk.toggled.connect(self._auto_toggled)
-        self.save_btn.clicked.connect(self.save_frame)
+        self.save_btn.clicked.connect(lambda: self.save_frame())
+        self.dark_btn.clicked.connect(self.take_dark)
         self.folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.run_dir))))
         # ROI is left out: its four fields are edited one at a time and an intermediate ROI could be
         # rejected by the camera, which would end the live view. ROI changes need Apply Settings.
@@ -315,6 +321,7 @@ class CameraPanel(QWidget):
         self.apply_btn.setEnabled(c and not self._external_busy and not self._busy and not self._stopping)
         self.live_btn.setEnabled(c and not self._external_busy and not self._busy and not self._stopping)
         self.save_btn.setEnabled(c and not self._external_busy and not self._busy and not self._stopping)
+        self.dark_btn.setEnabled(self.save_btn.isEnabled())
         self.folder_btn.setEnabled(self.run_dir is not None)
         set_role(self.info_lbl, "statusOk" if c else "statusIdle")
         if self.image.image is not None:
@@ -567,12 +574,22 @@ class CameraPanel(QWidget):
         self.sat_lbl.show()
         set_state(self.sat_lbl, "warn" if saturated or zeros else "")
 
-    def save_frame(self):
+    def take_dark(self):
+        """One dark frame as its own run. Real camera: the operator confirms that the light is blocked."""
         if self.client is None or self._external_busy:
             return
-        root = self.data_dir / f"camera_frame_{dt.datetime.now():%Y%m%d_%H%M%S_%f}"
+        if not self.client.simulated and QMessageBox.question(
+                self, "Take camera dark", "Block ALL light to the camera (cover the input or turn the lamp "
+                "off; the ASI533 has no shutter), then press Yes to record the dark frame.") != QMessageBox.Yes:
+            return
+        self.save_frame("camera_dark")
+
+    def save_frame(self, kind: str = "camera_frame"):
+        if self.client is None or self._external_busy:
+            return
+        root = self.data_dir / f"{kind}_{dt.datetime.now():%Y%m%d_%H%M%S_%f}"
         if self._live is not None:
-            self._live.request_save(root)  # the live thread records its next frame there
+            self._live.request_save(root, kind)  # the live thread records its next frame there
             self.saved_lbl.setText("Recording the next frame…")
             return
         client, settings = self.client, self.settings_tuple()
@@ -581,7 +598,7 @@ class CameraPanel(QWidget):
 
         def go():
             client.configure(*settings)
-            return record_camera_frame(client, root)
+            return record_camera_frame(client, root, kind)
 
         def ok(session):
             self._show_applied(client.settings)
@@ -602,5 +619,7 @@ class CameraPanel(QWidget):
         self.run_dir = Path(root)
         self.saved_lbl.setText(f"Saved {dt.datetime.now():%H:%M:%S}: {Path(root).name}")
         self.saved_lbl.setToolTip(root)
-        self.log_message.emit(f"Camera raw frame saved: {root}")
+        dark = Path(root).name.startswith("camera_dark_")
+        self.log_message.emit(f"Camera {'dark' if dark else 'raw'} frame saved: {root}"
+                              + (" (restore the light before measuring)" if dark else ""))
         self._update_state()

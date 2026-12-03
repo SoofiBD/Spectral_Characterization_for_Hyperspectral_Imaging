@@ -14,7 +14,6 @@ compile_commands.json
 # Private measurements and generated output (kept locally)
 data/
 reports/
-captures/
 
 # Vendor SDK binaries: keep locally, not in git
 hsi/lamda_hsi/ASI_linux_mac_SDK_V1.41/lib/

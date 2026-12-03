@@ -1,6 +1,7 @@
 """Rebuild derived results from verified sessions without changing acquisition files."""
 from pathlib import Path
 import numpy as np
+from acquisition.archive import load_raw
 from acquisition.session import load_verified
 from analysis.spectral_analysis import analyze_spectrum, peak_repeatability
 
@@ -19,7 +20,7 @@ def analyze_raw(wl, raw, target, direction, reported, dark=None, saturation=6553
 def camera_row(root: Path, point: dict) -> dict:
     """Display values for one verified camera frame (raw file is only read)."""
     cam = point["camera"]
-    frame = np.load(root / cam["file"], mmap_mode="r", allow_pickle=False)
+    frame = np.asarray(load_raw(root, cam["file"], lazy=True))
     return {"camera_mean_counts": float(frame.mean(dtype=np.float64)),
             "camera_saturated_pixels": cam.get("saturated_pixels")}
 
@@ -31,8 +32,8 @@ def load_results(root: Path, point_spectra: dict | None = None, include_camera: 
     ref = manifest['references'].get('hdx_dark')
     dark, dark_axis = None, None
     if ref and not any(p.startswith('reference hdx_dark:') for p in problems):
-        with np.load(root / ref['file'], allow_pickle=False) as z:
-            dark, dark_axis = z['mean_raw'], z['wavelength_nm']
+        z = load_raw(root, ref['file'])
+        dark, dark_axis = z['mean_raw'], z['wavelength_nm']
     rows, profiles = [], {}
     for point in points:
         if 'hdx' not in point:
@@ -40,8 +41,8 @@ def load_results(root: Path, point_spectra: dict | None = None, include_camera: 
                 rows.append({'set_wavelength': point['target_nm'], 'direction': point['direction'],
                              'reported_position': point['reported_nm'], **camera_row(root, point)})
             continue
-        with np.load(root / point['hdx']['file'], allow_pickle=False) as z:
-            wl, raw = z['wavelength_nm'], z['raw_scans']
+        z = load_raw(root, point['hdx']['file'])
+        wl, raw = z['wavelength_nm'], z['raw_scans']
         applied = dark if 'hdx_dark' in point.get('references', []) else None
         if applied is not None and (not np.array_equal(wl, dark_axis) or
                                    ref['integration_ms'] != point['hdx']['integration_ms']):

@@ -25,18 +25,19 @@ MAX = 4000
 
 
 def make_run(root: Path, frames: dict, dark_value=100, kind="sample", serial="S1", temperature=20.0,
-             dark_temperature=20.0, exposure=1000, legacy=False, max_intensity=MAX):
-    """frames: {(direction, nm): 2D uint16 array}; dark is a constant frame."""
+             dark_temperature=20.0, exposure=1000, legacy=False, max_intensity=MAX, dark=True):
+    """frames: {(direction, nm): 2D uint16 array}; dark is a constant frame (dark=False: none)."""
     session = Session(root, {"parameters": {"kind": kind}, "channels": ["camera"],
                              "devices": {"camera": {"model": "fake", "serial": serial, "simulated": True,
                                                     "max_intensity": max_intensity}}})
     m = session.manifest
     m["camera_settings"] = dict(SETTINGS)
     shape = next(iter(frames.values())).shape
-    np.save(root / "camera_dark.npy", np.full(shape, dark_value, dtype="<u2"))
-    session.set_reference("camera_dark", {**session.record("camera_dark.npy"), "exposure_us": 1000,
-                                          "temperature_c": dark_temperature, "dtype": "uint16",
-                                          "shape": list(shape), "settings": dict(SETTINGS)})
+    if dark:
+        np.save(root / "camera_dark.npy", np.full(shape, dark_value, dtype="<u2"))
+        session.set_reference("camera_dark", {**session.record("camera_dark.npy"), "exposure_us": 1000,
+                                              "temperature_c": dark_temperature, "dtype": "uint16",
+                                              "shape": list(shape), "settings": dict(SETTINGS)})
     for i, ((direction, nm), frame) in enumerate(frames.items()):
         name = f"{i:04d}_{direction}_{nm:g}nm.npy"
         np.save(root / name, frame.astype("<u2"))
@@ -44,11 +45,28 @@ def make_run(root: Path, frames: dict, dark_value=100, kind="sample", serial="S1
                "dtype": "uint16", "shape": list(frame.shape), "saturated_pixels": int((frame >= MAX).sum()),
                "settings": dict(SETTINGS)}
         point = {"index": i, "status": "complete", "direction": direction, "target_nm": nm,
-                 "reported_nm": nm + 0.1, "camera": cam, "references": ["camera_dark"]}
+                 "reported_nm": nm + 0.1, "camera": cam, "references": ["camera_dark"] if dark else []}
         if legacy:
             del cam["settings"]
             del point["references"]
         session.add_point(point)
+    session.finish("complete")
+    return root
+
+
+def make_dark_run(root: Path, value=100, shape=(8, 16), serial="S1", temperature=20.0, **settings):
+    """A separately recorded camera dark (Camera tab → Take Dark), written like record_camera_frame."""
+    used = {**SETTINGS, **settings}
+    session = Session(root, {"kind": "camera_dark", "parameters": {"kind": "camera_dark"},
+                             "devices": {"camera": {"model": "fake", "serial": serial, "simulated": True,
+                                                    "max_intensity": MAX}},
+                             "camera_settings": used})
+    np.save(root / "frame_0000.npy", np.full(shape, value, dtype="<u2"))
+    session.add_point({"index": 0, "status": "complete", "direction": "stationary", "target_nm": None,
+                       "reported_nm": None, "references": [],
+                       "camera": {**session.record("frame_0000.npy"), "exposure_us": used["exposure_us"],
+                                  "temperature_c": temperature, "dtype": "uint16", "shape": list(shape),
+                                  "settings": used}})
     session.finish("complete")
     return root
 
@@ -131,6 +149,45 @@ class AnalysisTests(unittest.TestCase):
             ra.load_camera_run(tampered)
         with self.assertRaisesRegex(ValueError, "outside"):
             ra.analyze(ra.load_camera_run(self.root), ((0, 0, 17, 8), BOXES[1]))
+
+    def test_run_without_dark_and_separate_dark_run(self):
+        bare = make_run(self.tmp / "bare", self.frames, dark=False)
+        raw = ra.load_camera_run(bare)
+        self.assertFalse(raw.has_dark)
+        self.assertEqual(raw.dark_source, {"kind": "none"})
+        row = ra.analyze(raw, BOXES)[0]
+        self.assertAlmostEqual(row["a_mean"], 500.0)  # raw counts: signal 400 + offset/dark 100
+        white = ra.load_camera_run(make_run(self.tmp / "w", {k: two_level(800, 800) for k in self.frames},
+                                            kind="white"))
+        with self.assertRaisesRegex(ValueError, "needs a camera dark"):
+            ra.analyze(raw, BOXES, white)
+        dark = make_dark_run(self.tmp / "camera_dark_1")
+        run = ra.load_camera_run(bare, dark_root=dark)
+        self.assertEqual(run.dark_source["kind"], "separate run")
+        self.assertAlmostEqual(ra.analyze(run, BOXES)[0]["a_mean"], 400.0)
+        self.assertAlmostEqual(ra.analyze(run, BOXES, white)[0]["a_reflectance"], 0.5)
+        for name, other, why in (
+                ("gain", make_dark_run(self.tmp / "d_gain", gain=11), "settings"),
+                ("serial", make_dark_run(self.tmp / "d_serial", serial="S2"), "different camera"),
+                ("hot", make_dark_run(self.tmp / "d_hot", temperature=30.0), "temperature"),
+                ("sample", self.root, "camera dark")):
+            with self.assertRaisesRegex(ValueError, why, msg=name):
+                ra.load_camera_run(bare, dark_root=other)
+        with self.assertRaisesRegex(ValueError, "its own camera dark"):
+            ra.load_camera_run(self.root, dark_root=dark)
+
+    def test_pixel_csv_export(self):
+        run = ra.load_camera_run(self.root)
+        out = ra.export_pixel(run, 2, 3, self.tmp / "pixel.csv")
+        import csv
+        rows = list(csv.DictReader(out.open()))
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(float(rows[0]["signal"]), float(self.frames[("forward", 500.0)][3, 2]) - 100)
+        self.assertEqual((rows[0]["frame_x"], rows[0]["frame_y"], rows[0]["dark"]), ("2", "3", "own"))
+        with self.assertRaises(FileExistsError):
+            ra.export_pixel(run, 2, 3, out)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            ra.export_pixel(run, 2, 3, self.root / "pixel.csv")
 
     def test_legacy_points_without_settings_or_references(self):
         run = ra.load_camera_run(make_run(self.tmp / "legacy", self.frames, legacy=True))
@@ -281,14 +338,16 @@ class ReviewDialogTests(unittest.TestCase):
         dialog.slider.setValue(2)
         self.assertEqual(dialog.choice.currentIndex(), 2)
         self.assertIn("backward", dialog.frame_lbl.text())
-        # Pixel readout: the display sample at (x, y) is frame[y*SCALE, x*SCALE]; raw files unchanged.
+        # Pixel readout at full resolution: image coordinates are stored-frame pixels.
         x, y = 70, 9
         raw = int(frames[("backward", 500.0)][y, x])
-        text = dialog.read_pixel(x / dialog.SCALE + 0.4, y / dialog.SCALE + 0.4)
+        text = dialog.read_pixel(x + 0.4, y + 0.4)
         self.assertIn(f"raw {raw}, dark 100, signal {raw - 100}", text)
         self.assertIn("sensor position unknown", text)  # SETTINGS ROI is 16×8, these frames are 128×64
         self.assertIsNone(dialog.read_pixel(-1, 0))
-        rows = dialog.select_pixel(x / dialog.SCALE, y / dialog.SCALE)  # white mode is on: reflectance too
+        self.assertFalse(dialog.pixel_btn.isEnabled())
+        rows = dialog.select_pixel(x + 0.9, y + 0.1)  # white mode is on: reflectance too
+        self.assertTrue(dialog.pixel_btn.isEnabled())
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows, ra.pixel_spectrum(dialog.run, x, y, dialog.white))
         self.assertIn("reflectance", rows[0])
@@ -296,6 +355,14 @@ class ReviewDialogTests(unittest.TestCase):
         dialog.mode.setCurrentIndex(0)  # counts mode keeps the pixel and drops reflectance
         self.assertNotIn("reflectance", dialog.pixel_rows[0])
         self.assertEqual(dialog.select_pixel(-1, 0), [])
+        from PySide6.QtWidgets import QFileDialog
+        original = QFileDialog.getSaveFileName
+        QFileDialog.getSaveFileName = lambda *a, **k: (str(a[2]), "CSV")  # accept the proposed path
+        try:
+            exported = dialog.export_pixel_dialog()
+        finally:
+            QFileDialog.getSaveFileName = original
+        self.assertTrue(exported.name.startswith(f"{root.name}_pixel_x70_y9_") and exported.parent == root.resolve().parent)
         out = dialog.save()
         self.assertIsNotNone(out, self.messages)
         self.assertTrue({"roi.json", "roi_signals.csv", "roi_signals.png", "roi_ratio.png",
@@ -325,6 +392,36 @@ class ReviewDialogTests(unittest.TestCase):
         self.assertEqual(picker.selected, data / "run_1")
         white = RunPicker(data, kind="white", camera_only=False)
         self.assertEqual([r["name"] for r in white.runs], ["run_2"])
+
+    def test_review_without_dark_offers_separate_dark(self):
+        import gui.characterization_panel as panel_module
+        from PySide6.QtWidgets import QMessageBox
+        from gui.camera_review import CameraReview, RunPicker
+        from gui.main_window import MainWindow
+        root = make_run(self.tmp / "data" / "run", {("forward", 500.0): two_level(400, 200)}, dark=False)
+        dark = make_dark_run(self.tmp / "data" / "camera_dark_1")
+        win = MainWindow(self.tmp, simulate=True)
+        cp = win.char_panel
+        picks, opened = [], []
+        original = RunPicker.choose, CameraReview.exec, QMessageBox.question
+        try:
+            RunPicker.choose = classmethod(lambda cls, data_dir, parent=None, **kw:
+                                           picks.append(kw) or (dark if kw.get("kind") == "camera_dark" else root))
+            CameraReview.exec = lambda dialog: opened.append(dialog)
+            for answer in (QMessageBox.No, QMessageBox.Yes):
+                QMessageBox.question = lambda *a, **k: answer
+                cp.review_camera()
+            raw, corrected = opened
+            self.assertEqual(raw.mode.itemText(0), "Raw counts (no dark)")
+            self.assertIn("No camera dark", raw.info.text())
+            self.assertEqual(corrected.run.dark_source["kind"], "separate run")
+            self.assertEqual(picks[-1]["kind"], "camera_dark")
+            self.assertIs(panel_module.QMessageBox, QMessageBox)
+        finally:
+            RunPicker.choose, CameraReview.exec, QMessageBox.question = original
+            for dialog in opened:
+                dialog.close()
+            win.close()
 
     def test_panel_opens_picked_run_with_white_reference(self):
         import gui.characterization_panel as panel_module

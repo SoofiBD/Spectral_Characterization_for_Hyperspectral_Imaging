@@ -5,7 +5,6 @@ Calculations live in analysis.roi_analysis. Raw frames are memory-mapped read-on
 from __future__ import annotations
 
 import datetime as dt
-import math
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +33,7 @@ class RunPicker(QDialog):
         self.current = Path(current).resolve() if current else None
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(f"Runs in {self.data_dir}" + (f" — kind: {kind}" if kind else "")))
-        self.camera_only = QCheckBox("Only camera runs with a camera dark", checked=camera_only)
+        self.camera_only = QCheckBox("Only runs with camera frames", checked=camera_only)
         self.camera_only.toggled.connect(self.refresh)
         layout.addWidget(self.camera_only)
         self.table = QTableWidget(0, len(self.COLUMNS))
@@ -58,7 +57,7 @@ class RunPicker(QDialog):
         if self.kind:
             runs = [r for r in runs if r["kind"] == self.kind or r["error"]]
         if self.camera_only.isChecked():
-            runs = [r for r in runs if r["camera_points"] and r["camera_dark"]]
+            runs = [r for r in runs if r["camera_points"]]
         self.runs = runs
         self.table.setRowCount(0)
         for r in runs:
@@ -97,14 +96,14 @@ class RunPicker(QDialog):
         return dialog.selected if dialog.exec() == QDialog.Accepted else None
 
 class CameraReview(QDialog):
-    DISPLAY_PIXELS = 1000  # display decimation target; ROI coordinates map back to full-resolution pixels
+    """Image coordinates are full-resolution pixels of the stored frame; pyqtgraph downsamples only
+    the drawing when zoomed out, so zooming in shows and selects single pixels."""
 
     def __init__(self, root: Path, parent=None, temperature_tolerance_c: float = 2.0,
-                 white_root: Path | None = None):
+                 white_root: Path | None = None, dark_root: Path | None = None):
         super().__init__(parent)
-        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c)
+        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c, Path(dark_root) if dark_root else None)
         self.root = self.run.root
-        self.SCALE = max(1, math.ceil(max(self.run.shape) / self.DISPLAY_PIXELS))
         self.white, white_note = None, ""
         if white_root:
             try:
@@ -120,8 +119,13 @@ class CameraReview(QDialog):
         self.setWindowTitle(f"Camera scan review — {self.root.name}")
         self.resize(1180, 920)
         layout = QVBoxLayout(self)
-        notes = [f"Dark-subtracted signal of stored RAW16 frames. Display is decimated {self.SCALE}×; "
-                 "ROI statistics use every pixel."]
+        dark = self.run.dark_source
+        notes = ["Dark-subtracted signal of stored RAW16 frames (run's own dark)." if dark["kind"] == "own" else
+                 f"Dark-subtracted signal using the separate dark run {Path(dark['session']).name}."
+                 if dark["kind"] == "separate run" else
+                 "No camera dark: signals are RAW counts including the camera offset and dark current; "
+                 "white correction is not available."]
+        notes.append("Zoom in (mouse wheel) to see single pixels; ROI statistics use every pixel.")
         if self.run.problems:
             notes.append(f"Only verified frames are used; {len(self.run.problems)} recovery warning(s).")
         if self.run.max_intensity is None:
@@ -139,22 +143,24 @@ class CameraReview(QDialog):
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(0, len(self.run.points) - 1)
         self.mode = QComboBox()
-        self.mode.addItem("Dark-subtracted counts", "counts")
+        self.mode.addItem("Dark-subtracted counts" if self.run.has_dark else "Raw counts (no dark)", "counts")
         if self.white is not None:
             self.mode.addItem("White-corrected (relative reflectance)", "white")
         load_btn, preset_btn, save_btn = (QPushButton(t) for t in
                                           ("Load ROI…", "Save ROI preset…", "Export analysis…"))
+        self.pixel_btn = QPushButton("Export pixel spectrum…")
+        self.pixel_btn.setEnabled(False)
         controls.addWidget(QLabel("Frame:"))
         controls.addWidget(self.choice)
         controls.addWidget(self.slider, 1)
         controls.addWidget(self.mode)
-        for b in (load_btn, preset_btn, save_btn):
+        for b in (load_btn, preset_btn, save_btn, self.pixel_btn):
             controls.addWidget(b)
         layout.addLayout(controls)
         self.frame_lbl = QLabel()
         layout.addWidget(self.frame_lbl)
-        self.pixel_lbl = QLabel("Move the pointer over the image to read a pixel (full-resolution raw values); "
-                                "click to plot that pixel's spectrum (grey dashed).")
+        self.pixel_lbl = QLabel("Move the pointer over the image to read a pixel; click to plot that pixel's "
+                                "spectrum (grey dashed) and enable Export pixel spectrum.")
         self.pixel_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.pixel_lbl)
 
@@ -162,9 +168,9 @@ class CameraReview(QDialog):
         self.image_plot.setAspectLocked(True)
         self.image_plot.invertY(True)  # same orientation as the Camera tab
         self.image = pg.ImageItem(axisOrder="row-major")
+        self.image.setAutoDownsample(True)  # drawing only; the image holds every pixel
         self.image_plot.addItem(self.image)
-        h, w = self.run.shape
-        dh, dw = h / self.SCALE, w / self.SCALE
+        dh, dw = self.run.shape
         self.rois = []
         for name, x in (("a", dw * .3), ("b", dw * .6)):
             roi = pg.RectROI((x, dh * .4), (dw * .1, dh * .1),
@@ -198,6 +204,7 @@ class CameraReview(QDialog):
         load_btn.clicked.connect(self.load_roi)
         preset_btn.clicked.connect(self.save_preset)
         save_btn.clicked.connect(self.save)
+        self.pixel_btn.clicked.connect(self.export_pixel_dialog)
         # One common display scale for all frames (display only; sampled every 32 px).
         top = [np.percentile(np.asarray(f[::32, ::32], dtype=np.float32) - self.run.dark[::32, ::32], 99.5)
                for f in self.run.frames]
@@ -209,8 +216,8 @@ class CameraReview(QDialog):
     def show_frame(self, index: int):
         if not 0 <= index < len(self.run.frames):
             return
-        frame = np.asarray(self.run.frames[index][::self.SCALE, ::self.SCALE], dtype=np.float32)
-        self.image.setImage(frame - self.run.dark[::self.SCALE, ::self.SCALE], autoLevels=False, levels=self.levels)
+        frame = np.asarray(self.run.frames[index], dtype=np.float32)
+        self.image.setImage(frame - self.run.dark, autoLevels=False, levels=self.levels)
         p = self.run.points[index]
         cam = p["camera"]
         reported = p.get("reported_nm")
@@ -228,26 +235,29 @@ class CameraReview(QDialog):
         point = self.image_plot.getViewBox().mapSceneToView(event.scenePos())
         self.select_pixel(point.x(), point.y())
 
-    def select_pixel(self, xd: float, yd: float) -> list[dict]:
-        """Plot the spectrum of the stored pixel shown at display position (xd, yd)."""
-        x, y = int(xd) * self.SCALE, int(yd) * self.SCALE
+    def _pixel_at(self, xd: float, yd: float) -> tuple[int, int] | None:
         h, w = self.run.shape
-        if xd < 0 or yd < 0 or x >= w or y >= h:
+        if not (0 <= xd < w and 0 <= yd < h):
+            return None
+        return int(xd), int(yd)
+
+    def select_pixel(self, xd: float, yd: float) -> list[dict]:
+        """Plot the spectrum of the stored pixel at image position (xd, yd)."""
+        pixel = self._pixel_at(xd, yd)
+        if pixel is None:
             return []
-        self.pixel = (x, y)
+        self.pixel = pixel
+        self.pixel_btn.setEnabled(True)
         self.update_curves()
         return self.pixel_rows
 
     def read_pixel(self, xd: float, yd: float) -> str | None:
-        """Readout of the stored pixel shown at display position (xd, yd): the displayed sample is
-        frame[y*SCALE, x*SCALE], so the values match the image. Raw files are only read."""
+        """Readout of the stored pixel at image position (xd, yd). Raw files are only read."""
         index = self.choice.currentIndex()
-        if xd < 0 or yd < 0 or not 0 <= index < len(self.run.frames):
+        pixel = self._pixel_at(xd, yd)
+        if pixel is None or not 0 <= index < len(self.run.frames):
             return None
-        x, y = int(xd) * self.SCALE, int(yd) * self.SCALE
-        h, w = self.run.shape
-        if x >= w or y >= h:
-            return None
+        x, y = pixel
         raw, dark = int(self.run.frames[index][y, x]), int(self.run.dark[y, x])
         saturated = self.run.max_intensity is not None and raw >= self.run.max_intensity
         text = (f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}: "
@@ -259,9 +269,8 @@ class CameraReview(QDialog):
         x, y = roi.pos()
         w, h = roi.size()
         height, width = self.run.shape
-        x0, y0 = max(0, int(round(x * self.SCALE))), max(0, int(round(y * self.SCALE)))
-        x1 = min(width, int(round((x + w) * self.SCALE)))
-        y1 = min(height, int(round((y + h) * self.SCALE)))
+        x0, y0 = max(0, int(round(x))), max(0, int(round(y)))
+        x1, y1 = min(width, int(round(x + w))), min(height, int(round(y + h)))
         if x1 <= x0 or y1 <= y0:
             raise ValueError("Each selected region must contain pixels inside the image")
         return x0, y0, x1, y1
@@ -271,8 +280,8 @@ class CameraReview(QDialog):
 
     def set_boxes(self, boxes):
         for roi, (x0, y0, x1, y1) in zip(self.rois, ra.check_boxes(boxes, self.run.shape)):
-            roi.setPos((x0 / self.SCALE, y0 / self.SCALE), update=False, finish=False)
-            roi.setSize(((x1 - x0) / self.SCALE, (y1 - y0) / self.SCALE), finish=False)
+            roi.setPos((x0, y0), update=False, finish=False)
+            roi.setSize((x1 - x0, y1 - y0), finish=False)
         self.update_curves()
 
     @property
@@ -291,7 +300,8 @@ class CameraReview(QDialog):
         white = self.white_mode
         a, b = ("a_reflectance", "b_reflectance") if white else ("a_mean", "b_mean")
         r = "reflectance_ratio_a_b" if white else "ratio_a_b"
-        self.signal_plot.setLabel("left", "Relative reflectance" if white else "Counts/px")
+        self.signal_plot.setLabel("left", "Relative reflectance" if white else
+                                "Counts/px" if self.run.has_dark else "Raw counts/px (no dark)")
         self.ratio_plot.setLabel("left", "A / B" + (" (white-corrected)" if white else ""))
         for direction, symbol in (("forward", "o"), ("backward", "t")):
             subset = sorted((x for x in self.rows if x["direction"] == direction), key=lambda x: x["target_nm"])
@@ -347,6 +357,26 @@ class CameraReview(QDialog):
         self.signal_plot.setTitle("A (blue) and B (orange): mean ± s.e.   pixel "
                                   f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}"
                                   " (grey, red = saturated)   ○ forward  △ backward")
+
+    def export_pixel_path(self) -> Path:
+        x, y = self.pixel
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        return self.root.parent / f"{self.root.name}_pixel_x{x}_y{y}_{stamp}.csv"
+
+    def export_pixel_dialog(self) -> Path | None:
+        if self.pixel is None:
+            return None
+        path, _ = QFileDialog.getSaveFileName(self, "Export pixel spectrum", str(self.export_pixel_path()),
+                                              "CSV (*.csv)")
+        if not path:
+            return None
+        try:
+            out = ra.export_pixel(self.run, *self.pixel, Path(path), self.white if self.white_mode else None)
+        except Exception as exc:
+            QMessageBox.critical(self, "Export failed", str(exc))
+            return None
+        QMessageBox.information(self, "Saved", f"Pixel spectrum saved to {out}")
+        return out
 
     def load_roi(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load ROI preset or roi.json", str(self.root.parent),

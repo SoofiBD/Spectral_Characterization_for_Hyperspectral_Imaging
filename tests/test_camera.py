@@ -140,6 +140,23 @@ def main():
         assert len(list((base / "data").glob("camera_frame_*"))) == 2  # nothing else written to data/
         print("camera alone: live view, settings, raw frame recording OK")
 
+        # Take Dark: its own run (kind camera_dark), simulated light blocked, scene restored afterwards.
+        light = cam.run_dir
+        cam.dark_btn.click()
+        wait(app, lambda: cam.run_dir != light and cam.save_btn.isEnabled(), what="dark frame")
+        dark_manifest, dark_points, problems = load_verified(cam.run_dir)
+        assert cam.run_dir.name.startswith("camera_dark_") and not problems
+        assert dark_manifest["parameters"]["kind"] == "camera_dark" and len(dark_points) == 1
+        dark_frame = np.load(cam.run_dir / dark_points[0]["camera"]["file"])
+        light_frame = np.load(light / load_verified(light)[1][0]["camera"]["file"])
+        assert dark_frame.mean() < light_frame.mean(), (dark_frame.mean(), light_frame.mean())
+        dark_run = cam.run_dir
+        cam.save_btn.click()
+        wait(app, lambda: cam.run_dir != dark_run and cam.save_btn.isEnabled(), what="light frame after dark")
+        after = np.load(cam.run_dir / load_verified(cam.run_dir)[1][0]["camera"]["file"])
+        assert after.mean() > dark_frame.mean()  # the simulated light is back on
+        print("Take Dark: separate camera_dark run, light restored OK")
+
         # 2) Scan handover: live preview running, camera + simulated Arduino, HDX NOT connected.
         exposures, handed_over = [], [None]
         guard_single_owner(cam.client, exposures, handed_over)

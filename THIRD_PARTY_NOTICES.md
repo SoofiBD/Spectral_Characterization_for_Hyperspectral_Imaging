@@ -10,8 +10,6 @@ physical camera operation. No endorsement by the vendor is implied.
 ## Other dependencies
 
 Python package dependencies are listed in [requirements.txt](requirements.txt) and retain their own licenses.
-The optional legacy ImGui application fetches GLFW, Dear ImGui, ImPlot and stb through its CMake build;
-those projects retain their upstream licenses. The normal headless camera target does not fetch that GUI stack.
 
 ## Application source
 
