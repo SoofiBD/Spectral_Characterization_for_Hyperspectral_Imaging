@@ -405,6 +405,14 @@ class ReviewDialogTests(unittest.TestCase):
         self.assertIn("Sample: yaprak   Note: n1", dialog.info.text())
         dialog.close()
 
+    def _wait_idle(self, cp):
+        import time
+        end = time.monotonic() + 30
+        while cp.busy and time.monotonic() < end:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertFalse(cp.busy)
+
     def test_review_without_dark_offers_separate_dark(self):
         import gui.characterization_panel as panel_module
         from PySide6.QtWidgets import QMessageBox
@@ -423,6 +431,7 @@ class ReviewDialogTests(unittest.TestCase):
             for answer in (QMessageBox.No, QMessageBox.Yes):
                 QMessageBox.question = lambda *a, **k: answer
                 cp.review_camera()
+                self._wait_idle(cp)
             raw, corrected = opened
             self.assertEqual(raw.mode.itemText(0), "Raw counts (no dark)")
             self.assertIn("No camera dark", raw.info.text())
@@ -454,6 +463,7 @@ class ReviewDialogTests(unittest.TestCase):
             cp._choose_white()
             self.assertEqual(cp.white_path.text(), str(white))
             cp.review_camera()
+            self._wait_idle(cp)
             self.assertEqual(len(opened), 1, self.messages)
             self.assertIsNotNone(opened[0].white)
             self.assertEqual(picks[0]["kind"], "white")

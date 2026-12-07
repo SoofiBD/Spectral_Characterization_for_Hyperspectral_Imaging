@@ -56,7 +56,7 @@ def main():
         assert cp.params['integration_ms']==6 and cp.params['averages']==1
         assert cp.recorded_devices==original_info['devices']
         QFileDialog.getExistingDirectory=lambda *args,**kw:str(run)
-        cp.load_run()
+        cp.load_run();wait(app,lambda:not cp.busy)
         assert len(cp.rows)==2 and cp.run_dir==run
         assert cp.generate_pdf(interactive=False).is_file()
         # A long settle is interruptible; close must not destroy a running worker.

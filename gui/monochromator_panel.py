@@ -188,6 +188,10 @@ class MonochromatorPanel(QWidget):
         set_role(self.status_lbl, "statusIdle" if text == "DISCONNECTED" else
                  "statusBad" if bad else "statusBusy" if busy else "statusOk")
 
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
     def set_external_busy(self, busy: bool):
         """Lock manual controls while an automated scan owns the device."""
         self._external_busy = busy

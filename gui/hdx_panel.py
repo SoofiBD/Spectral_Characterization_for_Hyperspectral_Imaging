@@ -56,7 +56,7 @@ class HDXPanel(QWidget):
         self.info_lbl.setObjectName("statusIdle")
         cf = QFormLayout(conn)
         self.backend_combo = QComboBox()
-        self.backend_combo.addItems(getattr(self.ctrl, "available_backends", ["native", "pyseabreeze", "cseabreeze"]))
+        self.backend_combo.addItems(["native", "pyseabreeze", "cseabreeze"])
         self.backend_combo.setCurrentText(self.ctrl.backend)
         self.serial_edit = QLineEdit()
         self.serial_edit.setPlaceholderText("Serial number (empty: first available)")
@@ -167,6 +167,24 @@ class HDXPanel(QWidget):
         self.save_btn.clicked.connect(self._save)
         self.open_btn.clicked.connect(self._open_measurement)
         self.folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.run_dir))))
+
+    @property
+    def busy(self) -> bool:
+        return self._live is not None or bool(self._stopping) or self._busy
+
+    def _background(self, fn, on_result, error_title: str):
+        """Run a slow load off the GUI thread; the panel stays locked (busy) until it ends."""
+        def failed(message):
+            self.log_message.emit(f"{error_title}: {message}")
+            QMessageBox.critical(self, error_title, message)
+
+        def finished():
+            self._busy = False
+            self._update_state()
+
+        self._busy = True
+        self._update_state()
+        run_task(fn, on_result=on_result, on_error=failed, on_finished=finished)
 
     def _update_state(self):
         c = self.ctrl.is_connected
@@ -315,14 +333,14 @@ class HDXPanel(QWidget):
         path = QFileDialog.getExistingDirectory(self, "Open HDX measurement", str(self.data_dir))
         if not path:
             return
-        try:
-            root = Path(path)
+        root = Path(path)
+
+        def load():
             spectra = {}
             manifest, rows, _, problems = load_results(root, spectra)
-            title = "Saved Spectrum"
             if rows:  # last verified point with its own spectrum (forward or backward)
                 row = rows[-1]
-                self.show_spectrum(*spectra[len(rows) - 1], row["set_wavelength"])
+                shown = (*spectra[len(rows) - 1], row["set_wavelength"])
                 title = f"Saved Spectrum: {row['set_wavelength']:g} nm, {row['direction']}"
             else:
                 manifest, _, problems = load_verified(root)
@@ -330,7 +348,12 @@ class HDXPanel(QWidget):
                 if not ref or problems:
                     raise ValueError("No complete verified HDX measurement: " + "; ".join(problems))
                 data = load_raw(root, ref["file"])
-                self.show_spectrum(data["wavelength_nm"], data["mean_raw"])
+                shown, title = (data["wavelength_nm"], data["mean_raw"]), "Saved Spectrum"
+            return shown, title, problems
+
+        def show(result):
+            shown, title, problems = result
+            self.show_spectrum(*shown)
             self.run_dir = root
             self.saved_lbl.setText("Saved measurement opened. Use Open Saved Folder to view the files.")
             self.saved_lbl.setToolTip(str(root))
@@ -338,14 +361,14 @@ class HDXPanel(QWidget):
             self._update_state()
             if problems:
                 QMessageBox.warning(self, "Recovery details", "\n".join(problems))
-        except Exception as exc:
-            QMessageBox.critical(self, "Cannot open measurement", str(exc))
+        self._background(load, show, "Cannot open measurement")
 
     def _load_dark(self):
         path = QFileDialog.getExistingDirectory(self, "Load verified HDX dark", str(self.data_dir))
         if not path:
             return
-        try:
+
+        def load():
             manifest, _, problems = load_verified(Path(path))
             ref = manifest["references"].get("hdx_dark")
             device = manifest["devices"].get("spectrometer")
@@ -364,10 +387,8 @@ class HDXPanel(QWidget):
                         not np.allclose(raw.mean(axis=0), mean)):
                     raise ValueError("Invalid dark arrays or wavelength axis")
                 store_dark(self.ctrl, raw.copy(), ref["captured_utc"])  # integration checked above
-            self.log_message.emit(f"Verified dark loaded from {path}")
-            self._update_state()
-        except Exception as exc:
-            QMessageBox.critical(self, "Cannot load dark", str(exc))
+        self._background(load, lambda _: self.log_message.emit(f"Verified dark loaded from {path}"),
+                         "Cannot load dark")
 
     def _toggle_live(self, on: bool):
         if on:

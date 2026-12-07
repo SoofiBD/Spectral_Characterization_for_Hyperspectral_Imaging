@@ -45,10 +45,10 @@ SHORTCUTS = [("Ctrl+1 … Ctrl+5", "Camera / Monochromator / HSI Scan / HDX / Gu
 
 # Remembered between sessions. Left out on purpose: the white-reference flag (would mislabel the next
 # scan), SET/RESET values (they declare or move the position) and dark subtraction (device state).
-PERSIST_SKIP = {"white_chk", "set_spin", "reset_spin", "subtract_chk"}
+PERSIST_SKIP = {"white_chk", "set_spin", "reset_spin", "subtract_chk", "cooler_chk", "target_spin"}
 
 
-from gui.workers import _active_tasks
+from gui.workers import active_count
 
 
 class MainWindow(QMainWindow):
@@ -267,7 +267,7 @@ class MainWindow(QMainWindow):
 
     def _open_run(self):
         self.tabs.setCurrentWidget(self.char_panel)
-        if self.char_panel.worker is None:
+        if not self.char_panel.busy:
             self.char_panel.load_run()
 
     def _persisted(self):
@@ -383,8 +383,7 @@ class MainWindow(QMainWindow):
 
     def _device_io_busy(self) -> bool:
         """Manual or live device I/O in progress (used by scan start and by close)."""
-        return bool(_active_tasks or self.hdx_panel._live is not None or self.hdx_panel._stopping or
-                    self.mono_panel._busy)
+        return bool(active_count() or self.hdx_panel.busy or self.mono_panel.busy)
 
     def closeEvent(self, event):
         busy = self.char_panel.worker is not None or self.camera_panel.busy or self._device_io_busy()

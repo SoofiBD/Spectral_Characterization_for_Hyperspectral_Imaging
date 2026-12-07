@@ -68,17 +68,21 @@ def main():
         assert win.hdx.dark is None
         QFileDialog.getExistingDirectory = lambda *args, **kw: str(dark_root)
         hp._load_dark()
+        wait(app, lambda: not hp._busy)
         assert win.hdx.dark_valid
         win.hdx.set_integration_time(101)
         old_dark = win.hdx.dark.copy()
         hp._load_dark()
+        wait(app, lambda: not hp._busy)
         assert warnings and "integration" in warnings.pop()
         assert np.array_equal(old_dark, win.hdx.dark)
         QFileDialog.getExistingDirectory = lambda *args, **kw: str(light_root)
         hp._open_measurement()
+        wait(app, lambda: not hp._busy)
         assert np.allclose(hp._last[1], expected)
         QFileDialog.getExistingDirectory = lambda *args, **kw: str(dark_root)
         hp._open_measurement()
+        wait(app, lambda: not hp._busy)
         assert np.array_equal(hp._last[1], old_dark)
         assert before == file_record(dark_root, "dark.npz")
 
@@ -148,6 +152,7 @@ def main():
         assert [r["direction"] for r in rows] == ["backward"] and len(problems) == 2
         QFileDialog.getExistingDirectory = lambda *args, **kw: str(run)
         hp._open_measurement()
+        wait(app, lambda: not hp._busy)
         with np.load(run / backward[0]["hdx"]["file"]) as z, np.load(run / "dark.npz") as d:
             expected = (z["raw_scans"] - d["mean_raw"]).mean(axis=0)
         assert np.allclose(hp._last[1], expected) and "backward" in hp.plot.plotItem.titleLabel.text

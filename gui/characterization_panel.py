@@ -4,231 +4,36 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import threading
 import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-import pyqtgraph.exporters
-from PySide6.QtCore import QThread, QUrl, Signal, Qt
+from PySide6.QtCore import QTimer, QUrl, Signal, Qt
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFormLayout,
                                QGridLayout, QGroupBox, QLineEdit, QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QProgressBar, QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from acquisition.coordinator import ScanCoordinator, preposition_target, scan_plan
+from acquisition.coordinator import preposition_target, scan_plan
 from analysis.cube_export import export_envi
+from analysis.roi_analysis import load_camera_run
 from analysis.white_export import export_white_spectra
-from analysis.session_analysis import analyze_raw, camera_row, load_results
+from analysis.session_analysis import load_results
 from analysis.report_generator import generate_report
-from analysis.spectral_analysis import CSV_COLUMNS, relative_response, summarize
+from analysis.spectral_analysis import CSV_COLUMNS, summarize
 from devices.asi_camera import ASICameraClient
 from devices.monochromator import MonochromatorController
 from devices.ocean_hdx import OceanHDXController
 from gui.widgets import IntSpinBox, NumberSpinBox, commit_spinboxes, hint, side_column
 from gui.camera_review import CameraReview, RunPicker
+from gui.scan_plots import PLOT_DEFS, draw_plots, export_plots  # noqa: F401  (re-exported)
+from gui.scan_worker import CharacterizationWorker  # noqa: F401  (re-exported)
+from gui.workers import run_task
 
 PROFILE_EVERY_NM = 50  # keep the averaged spectrum of every set wavelength that is a multiple of this
-
-PLOT_DEFS = [
-    ("accuracy", "Wavelength Accuracy", "Set wavelength (nm)", "Measured wavelength (nm)"),
-    ("error", "Wavelength Error", "Wavelength (nm)", "Error (nm)"),
-    ("fwhm", "Spectral Resolution (FWHM)", "Wavelength (nm)", "FWHM (nm)"),
-    ("profiles", "Normalized Spectral Profiles", "Wavelength (nm)", "Normalized intensity"),
-    ("profiles_counts", "Spectral Profiles (counts)", "Wavelength (nm)", "Intensity (counts, baseline removed)"),
-    ("response", "Relative Spectral Response", "Wavelength (nm)", "Relative intensity"),
-    ("fwd_bwd", "Forward / Backward Scan Comparison", "Set wavelength (nm)", "Measured − set (nm)"),
-]
-
-class CharacterizationWorker(QThread):
-    point_done = Signal(dict, object, object)   # result row, wavelength array (None: camera only), HDX average
-    status = Signal(str)
-    progress = Signal(int, int)
-    failed = Signal(str)
-    ask_user = Signal(str)   # GUI shows the message, then calls answer(ok)
-
-    def __init__(self, mono: MonochromatorController, hdx: OceanHDXController | None,
-                 params: dict, run_dir: Path, parent=None, camera_factory=ASICameraClient,
-                 camera_handover=None):
-        super().__init__(parent)
-        self.mono, self.hdx, self.p = mono, hdx, params  # hdx None: camera-only scan
-        self.run_dir = run_dir
-        self.camera_factory = camera_factory
-        self.camera_handover = camera_handover  # Camera tab client, lent after its preview has stopped
-        self.coordinator: ScanCoordinator | None = None
-        self._abort = False
-        self._answer = threading.Event()
-        self._answer_ok = False
-
-    def abort(self):
-        self._abort = True
-        self._answer_ok = False
-        self._answer.set()
-        if self.coordinator is not None:
-            self.coordinator.abort()
-
-    def answer(self, ok: bool):
-        self._answer_ok = ok
-        self._answer.set()
-
-    def _prompt(self, text: str) -> bool:
-        """Block the worker until the operator confirms a manual step."""
-        self._answer.clear()
-        if self._abort:
-            return False
-        self.ask_user.emit(text)
-        self._answer.wait()
-        return self._answer_ok and not self._abort
-
-    def _on_point(self, point: dict, wl: np.ndarray, raw_scans: list):
-        """Analysis of one completed (already saved) point; raw data is never changed here."""
-        res, avg = {}, None
-        if wl is not None:
-            res, avg = analyze_raw(wl, raw_scans, point["target_nm"], point["direction"],
-                                   point["reported_nm"], self.hdx.dark if self.hdx.dark_active else None,
-                                   self.hdx.max_intensity)
-        else:  # camera only: no spectral metrics exist
-            res = {"set_wavelength": point["target_nm"], "direction": point["direction"],
-                   "reported_position": point["reported_nm"]}
-        if "camera" in point:
-            res.update(camera_row(self.run_dir, point))
-            res["camera_file"] = str(self.run_dir / point["camera"]["file"])  # preview only, popped by the GUI
-        self.point_done.emit(res, wl, avg)
-        self.progress.emit(point["index"] + 1, self._total)
-
-    def run(self):
-        p = self.p
-        self._total = len(scan_plan(p["start"], p["stop"], p["step"], p["backward"]))
-        camera, own_camera = None, False
-        hdx = self.hdx
-        previous_subtract = hdx.subtract_dark if hdx is not None else None  # restored below
-        try:
-            modes = {self.mono.is_simulated}
-            if hdx is not None:
-                modes.add(hdx.is_simulated)
-            if p.get("camera"):
-                modes.add(p["camera"]["simulate"])
-            if len(modes) != 1:
-                raise ValueError("Mixed real/simulated devices are not allowed; reconnect devices in one mode")
-            if p.get("camera"):
-                if self.camera_handover is not None:  # waits until the live preview exposure has ended
-                    camera = self.camera_handover.acquire(lambda: self._abort)
-                if self._abort:
-                    return
-                if camera is None:  # Camera tab not connected: this scan owns its own camera process
-                    camera = self.camera_factory(simulate=p["camera"]["simulate"], log_path=self.run_dir / "camera.log",
-                                                 index=p["camera"].get("index", 0))
-                    own_camera = True
-                elif camera.simulated != p["camera"]["simulate"]:
-                    raise ValueError("Connected camera mode does not match the scan mode")
-            if hdx is not None:
-                hdx.subtract_dark = True
-            self.coordinator = ScanCoordinator(
-                self.mono, self.hdx, p, self.run_dir, camera, prompt=self._prompt,
-                on_state=lambda state, detail: self.status.emit(
-                    f"{state.value}: {detail}" if detail else state.value),
-                on_point=self._on_point)
-            if self._abort:  # aborted while the camera process was starting
-                return
-            self.coordinator.run()
-        except Exception as exc:
-            self.failed.emit(str(exc))
-        finally:
-            if hdx is not None:
-                hdx.subtract_dark = previous_subtract
-            if camera is not None and own_camera:  # a lent camera goes back to the Camera tab
-                camera.close()
-
-def draw_plots(plots: dict[str, pg.PlotWidget], df: pd.DataFrame, profiles: dict, light=False):
-    """Populate the six result plots. Used for both the GUI and the PDF export."""
-    fg = "#222222" if light else "#8f9aad"
-    c1, c2, c3 = ("#1565c0", "#c62828", "#2e7d32") if light else ("#4fc3f7", "#ff8a65", "#81c784")
-    for key, title, xl, yl in PLOT_DEFS:
-        pw = plots[key]
-        pw.clear()
-        pw.setTitle(title, color=fg, size="11pt")
-        pw.setLabel("bottom", xl, color=fg)
-        pw.setLabel("left", yl, color=fg)
-        pw.showGrid(x=True, y=True, alpha=0.25)
-        for ax in ("left", "bottom"):
-            pw.getAxis(ax).setPen(fg)
-            pw.getAxis(ax).setTextPen(fg)
-            pw.getAxis(ax).enableAutoSIPrefix(False)
-        if pw.plotItem.legend is None:
-            pw.addLegend(offset=(10, 10), labelTextColor=fg)
-        else:
-            pw.plotItem.legend.clear()
-    if df is None or df.empty or "measured_peak" not in df:  # spectral plots need HDX data
-        return
-    fwd = df[df["direction"] == "forward"].sort_values("set_wavelength")
-    bwd = df[df["direction"] == "backward"].sort_values("set_wavelength")
-    sym = dict(symbol="o", symbolSize=6)
-
-    x = fwd["set_wavelength"].to_numpy()
-    if len(x):
-        lo, hi = x.min(), x.max()
-        plots["accuracy"].plot([lo, hi], [lo, hi], pen=pg.mkPen(fg, style=Qt.DashLine), name="Ideal")
-        plots["accuracy"].plot(x, fwd["measured_peak"].to_numpy(), pen=pg.mkPen(c1, width=2),
-                               symbolBrush=c1, name="Measured", **sym)
-
-        err = fwd["error_nm"].to_numpy()
-        std = np.nan_to_num(fwd["peak_std_nm"].to_numpy()) if "peak_std_nm" in fwd else np.zeros_like(err)
-        plots["error"].addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen(fg, style=Qt.DashLine)))
-        plots["error"].addItem(pg.ErrorBarItem(x=x, y=err, height=2 * std, pen=pg.mkPen(c1)))
-        plots["error"].plot(x, err, pen=pg.mkPen(c1, width=2), symbolBrush=c1, name="Error", **sym)
-
-        plots["fwhm"].plot(x, fwd["fwhm_nm"].to_numpy(), pen=pg.mkPen(c3, width=2),
-                           symbolBrush=c3, name="FWHM", **sym)
-
-        rr = relative_response(df)
-        plots["response"].plot(rr["set_wavelength"].to_numpy(), rr["relative"].to_numpy(),
-                               pen=pg.mkPen(c1, width=2), symbolBrush=c1, name="Integrated", **sym)
-        rp = relative_response(df, "peak_intensity")
-        plots["response"].plot(rp["set_wavelength"].to_numpy(), rp["relative"].to_numpy(),
-                               pen=pg.mkPen(c2, width=2, style=Qt.DashLine), name="Peak", **sym)
-
-        plots["fwd_bwd"].addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen(fg, style=Qt.DashLine)))
-        plots["fwd_bwd"].plot(x, err, pen=pg.mkPen(c1, width=2), symbolBrush=c1, name="Forward", **sym)
-    if len(bwd):
-        plots["fwd_bwd"].plot(bwd["set_wavelength"].to_numpy(), bwd["error_nm"].to_numpy(),
-                              pen=pg.mkPen(c2, width=2), symbolBrush=c2, symbol="t",
-                              symbolSize=7, name="Backward")
-
-    for i, w in enumerate(sorted(profiles)):
-        wl, inten = profiles[w]
-        y = inten - np.median(np.sort(inten)[: inten.size // 3])
-        if y.max() <= 0:
-            continue
-        mask = np.abs(wl - w) < 25
-        color = pg.intColor(i, hues=len(profiles), maxValue=200 if light else 255)
-        plots["profiles"].plot(wl[mask], (y / y.max())[mask], pen=pg.mkPen(color, width=2), name=f"{w:g} nm")
-        plots["profiles_counts"].plot(wl[mask], y[mask], pen=pg.mkPen(color, width=2), name=f"{w:g} nm")
-
-
-def export_plots(df: pd.DataFrame, profiles: dict, out_dir: Path, stamp: str) -> list[tuple[str, str]]:
-    """Render plots into off-screen, white-background PlotWidgets and export PNGs."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    plots = {}
-    for key, *_ in PLOT_DEFS:
-        pw = pg.PlotWidget(background="w")
-        pw.setAttribute(Qt.WA_DontShowOnScreen, True)
-        pw.resize(1200, 700)
-        pw.show()  # layout only resolves on a shown widget; WA_DontShowOnScreen keeps it invisible
-        plots[key] = pw
-    draw_plots(plots, df, profiles, light=True)
-    QApplication.processEvents()
-    images = []
-    for key, title, *_ in PLOT_DEFS:
-        path = out_dir / f"{stamp}_{key}.png"
-        exp = pg.exporters.ImageExporter(plots[key].plotItem)
-        exp.export(str(path))
-        images.append((title, str(path)))
-    for pw in plots.values():
-        pw.deleteLater()
-    return images
 
 class CharacterizationPanel(QWidget):
     log_message = Signal(str)
@@ -256,6 +61,13 @@ class CharacterizationPanel(QWidget):
         self.show_tab = lambda name: None  # set by the main window: "camera" / "mono" / "hdx"
         self.recorded_devices = {}
         self._started = 0.0
+        self._loading = False  # a load/export task is running off the GUI thread
+        self._df: pd.DataFrame | None = None  # cache of `rows`; reset to None wherever rows change
+        self._plots_dirty = False
+        self._plot_timer = QTimer(self, singleShot=True, interval=500)  # live plots refresh at most ~2 Hz
+        self._plot_timer.timeout.connect(self._flush_plots)
+        self.last_cube: Path | None = None  # result of the last ENVI export
+        self.last_white_spectra: Path | None = None
         self._build_ui()
 
     def _build_ui(self):
@@ -558,10 +370,41 @@ class CharacterizationPanel(QWidget):
 
     @property
     def dataframe(self) -> pd.DataFrame:
-        return pd.DataFrame(self.rows)
+        if self._df is None:
+            self._df = pd.DataFrame(self.rows)
+        return self._df
+
+    @property
+    def busy(self) -> bool:
+        return self.worker is not None or self._loading
+
+    def _schedule_plots(self):
+        self._plots_dirty = True
+        if not self._plot_timer.isActive():
+            self._plot_timer.start()
+
+    def _flush_plots(self):
+        if self._plots_dirty:
+            self._plots_dirty = False
+            draw_plots(self.plots, self.dataframe, self.profiles)
+            self._draw_camera_signal()
+
+    def _background(self, fn, on_result, error_title: str, *args):
+        """Run a slow load/export off the GUI thread; buttons stay locked, errors are shown to the user."""
+        def failed(message):
+            self.log_message.emit(f"{error_title}: {message}")
+            QMessageBox.critical(self, error_title, message)
+
+        def finished():
+            self._loading = False
+            self._set_running(self.worker is not None)
+
+        self._loading = True
+        self._set_running(self.worker is not None)
+        run_task(fn, *args, on_result=on_result, on_error=failed, on_finished=finished)
 
     def start(self):
-        if not self.can_start():
+        if self._loading or not self.can_start():
             QMessageBox.warning(self, "Device busy", "Stop live acquisition and wait for pending device work before scanning.")
             return
         commit_spinboxes(self)  # use typed values even if Enter was not pressed
@@ -614,6 +457,7 @@ class CharacterizationPanel(QWidget):
         if use_hdx:
             self.recorded_devices["Spectrometer"] = self.hdx.device_info
         self.rows.clear()
+        self._df = None
         self.profiles.clear()
         self.table.setRowCount(0)
         self.last_csv = None
@@ -621,6 +465,7 @@ class CharacterizationPanel(QWidget):
         self.run_dir.mkdir(parents=True, exist_ok=False)
         self.progress.setValue(0)
         self._started = time.monotonic()
+        self._plots_dirty = False
         draw_plots(self.plots, pd.DataFrame(), {})
         self._draw_camera_signal()
         self.cam_image.clear()
@@ -673,16 +518,17 @@ class CharacterizationPanel(QWidget):
             self.state_lbl.setText("Aborting after current point…")
 
     def _set_running(self, running: bool):
-        self.start_btn.setEnabled(not running)
+        locked = running or self._loading  # a scan or a background load/export owns the results
+        self.start_btn.setEnabled(not locked)
         self.abort_btn.setEnabled(running)
-        self.load_btn.setEnabled(not running)
-        self.load_run_btn.setEnabled(not running)
-        self.camera_review_btn.setEnabled(not running)  # opens the run picker (current run preselected)
+        self.load_btn.setEnabled(not locked)
+        self.load_run_btn.setEnabled(not locked)
+        self.camera_review_btn.setEnabled(not locked)  # opens the run picker (current run preselected)
         spectral = bool(self.rows) and "measured_peak" in self.dataframe  # HDX metrics exist
-        self.csv_btn.setEnabled(not running and bool(self.rows))
-        self.pdf_btn.setEnabled(not running and spectral)
-        self.envi_btn.setEnabled(not running and bool(self.params.get("camera")) and self.run_dir is not None)
-        self.white_spectra_btn.setEnabled(not running and self.run_dir is not None and self.params.get("hdx", True))
+        self.csv_btn.setEnabled(not locked and bool(self.rows))
+        self.pdf_btn.setEnabled(not locked and spectral)
+        self.envi_btn.setEnabled(not locked and bool(self.params.get("camera")) and self.run_dir is not None)
+        self.white_spectra_btn.setEnabled(not locked and self.run_dir is not None and self.params.get("hdx", True))
         for box in self.param_boxes:  # the running scan has its parameters; editing would only mislead
             box.setEnabled(not running)
         if running:
@@ -695,9 +541,9 @@ class CharacterizationPanel(QWidget):
     def _on_point(self, res: dict, wl, avg):
         frame_path = res.pop("camera_file", None)
         self.rows.append(res)
+        self._df = None
         if frame_path is not None:
             self._show_camera_frame(Path(frame_path))
-            self._draw_camera_signal()
         for key, what in (("saturated_pixels", "HDX"), ("camera_saturated_pixels", "camera")):
             if res.get(key):
                 self.log_message.emit(f"{what} saturation at {res['set_wavelength']:g} nm ({res['direction']}): "
@@ -709,7 +555,7 @@ class CharacterizationPanel(QWidget):
                 self.profiles[res["set_wavelength"]] = (wl, avg)
         self._append_table_row(res)
         self.table.scrollToBottom()
-        draw_plots(self.plots, self.dataframe, self.profiles)
+        self._schedule_plots()
 
     def _show_camera_frame(self, path: Path):
         """Display a decimated copy of a recorded frame (the raw file is only read)."""
@@ -758,6 +604,8 @@ class CharacterizationPanel(QWidget):
                 self.recorded_devices = info["devices"]
             except (OSError, ValueError, KeyError) as exc:
                 self.log_message.emit(f"Run manifest could not be read: {exc}")
+        self._plot_timer.stop()
+        self._flush_plots()  # final, complete drawing
         self._set_running(False)
         if self.rows:
             self._show_summary()
@@ -843,10 +691,11 @@ class CharacterizationPanel(QWidget):
         chosen, dark = self._separate_dark(path, "show raw counts without dark subtraction")
         if not chosen:
             return
-        try:
-            CameraReview(path, self, self.temp_tolerance.value(), Path(white) if white else None, dark).exec()
-        except Exception as exc:
-            QMessageBox.critical(self, "Cannot review camera scan", str(exc))
+        tolerance = self.temp_tolerance.value()
+        # The hashing load runs off the GUI thread; the dialog opens once the run is known to be readable.
+        self._background(load_camera_run, lambda _run: CameraReview(
+            path, self, tolerance, Path(white) if white else None, dark).exec(),
+            "Cannot review camera scan", Path(path), tolerance, Path(dark) if dark else None)
 
     def _separate_dark(self, run: Path, without: str) -> tuple[bool, Path | None]:
         """For a run without its own camera dark, offer a separately recorded dark run.
@@ -865,34 +714,33 @@ class CharacterizationPanel(QWidget):
 
     def load_run(self):
         path = QFileDialog.getExistingDirectory(self, "Open verified run", str(self.data_dir))
-        if not path:
-            return
-        try:
-            manifest, rows, profiles, problems = load_results(Path(path), include_camera=True)
-            self.run_dir = Path(path)
-            self.params = manifest["parameters"]
-            self.recorded_devices = manifest["devices"]
-            self.rows.clear()
-            self.profiles.clear()
-            self.table.setRowCount(0)
-            for row in rows:
-                self.rows.append(row)
-                self._append_table_row(row)
-            self.profiles.update(profiles)
-            self.last_csv = None
-            draw_plots(self.plots, self.dataframe, self.profiles)
-            self._draw_camera_signal()
-            if "measured_peak" not in self.dataframe:
-                self.tabs.setCurrentWidget(self.cam_plot)
-            if rows:
-                self._show_summary()
-            self._set_running(False)
-            self.state_lbl.setText(f"Recovered {len(rows)} complete points; run {manifest['status']}"
-                                   + (f"; sample: {manifest['sample']}" if manifest.get("sample") else ""))
-            if problems:
-                QMessageBox.warning(self, "Recovery details", "\n".join(problems))
-        except Exception as exc:
-            QMessageBox.critical(self, "Cannot open run", str(exc))
+        if path:
+            self._background(lambda: load_results(Path(path), include_camera=True),
+                             lambda result: self._show_run(Path(path), *result), "Cannot open run")
+
+    def _show_run(self, path: Path, manifest, rows, profiles, problems):
+        self.run_dir = path
+        self.params = manifest["parameters"]
+        self.recorded_devices = manifest["devices"]
+        self.rows.clear()
+        self.profiles.clear()
+        self.table.setRowCount(0)
+        for row in rows:
+            self.rows.append(row)
+            self._append_table_row(row)
+        self._df = None
+        self.profiles.update(profiles)
+        self.last_csv = None
+        self._plots_dirty = True
+        self._flush_plots()
+        if "measured_peak" not in self.dataframe:
+            self.tabs.setCurrentWidget(self.cam_plot)
+        if rows:
+            self._show_summary()
+        self.state_lbl.setText(f"Recovered {len(rows)} complete points; run {manifest['status']}"
+                               + (f"; sample: {manifest['sample']}" if manifest.get("sample") else ""))
+        if problems:
+            QMessageBox.warning(self, "Recovery details", "\n".join(problems))
 
     def load_csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load results", str(self.data_dir), "CSV (*.csv)")
@@ -908,28 +756,26 @@ class CharacterizationPanel(QWidget):
             if "direction" not in df:
                 df["direction"] = "forward"
             self.rows = df.to_dict("records")
+            self._df = None
             self.profiles.clear()  # raw spectra are not stored in the CSV
             self.last_csv = Path(path)
-            # <run>_summary.csv sits next to its run; older runs kept summary.csv inside the run folder
+            # <run>_summary.csv sits next to its run
             sibling = Path(path).parent / Path(path).name.removesuffix("_summary.csv")
-            self.run_dir = sibling if Path(path).name.endswith("_summary.csv") and sibling.is_dir() else Path(path).parent
-            info_path = self.run_dir / "manifest.json"
-            if not info_path.exists():
-                info_path = self.run_dir / "run.json"
-            info = json.loads(info_path.read_text()) if info_path.exists() else {}
+            self.run_dir = sibling if Path(path).name.endswith("_summary.csv") and sibling.is_dir() else None
+            info_path = self.run_dir / "manifest.json" if self.run_dir else None
+            info = json.loads(info_path.read_text()) if info_path and info_path.exists() else {}
             vals = df["set_wavelength"]
             self.params = dict(start=vals.min(), stop=vals.max(),
                                step=float(np.median(np.diff(np.unique(vals)))) if len(vals) > 1 else 0,
                                averages=None, integration_ms=None, settle_s=None,
                                backward=bool((df["direction"] == "backward").any()), simulation=None)
             self.params.update(info.get("parameters", {}))
-            self.recorded_devices = info.get("devices", {"Monochromator": info.get("monochromator_port", "unknown"),
-                                                        "Spectrometer": info.get("spectrometer", "unknown")})
+            self.recorded_devices = info.get("devices", {})
             self.table.setRowCount(0)
             for res in self.rows:
                 self._append_table_row(res)
-            draw_plots(self.plots, df, self.profiles)
-            self._draw_camera_signal()
+            self._plots_dirty = True
+            self._flush_plots()
             self._show_summary()
             self._set_running(False)
             self.log_message.emit(f"Loaded {len(df)} rows from {path}")
@@ -960,28 +806,27 @@ class CharacterizationPanel(QWidget):
         if not self.run_dir or not self.white_path.text().strip():
             QMessageBox.warning(self, "White reference required", "Choose a verified white-reference run first.")
             return
-        try:
-            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            path = export_white_spectra(self.run_dir, Path(self.white_path.text()),
-                                       self.run_dir.parent / f"{self.run_dir.name}_normalized_{stamp}")
-            self.log_message.emit(f"White-normalized spectra: {path}")
-            return path
-        except Exception as exc:
-            QMessageBox.critical(self, "Export failed", str(exc))
+        run, white = self.run_dir, Path(self.white_path.text())
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
-    def export_cube(self) -> Path | None:
+        def done(path):
+            self.last_white_spectra = path
+            self.log_message.emit(f"White-normalized spectra: {path}")
+        self._background(export_white_spectra, done, "Export failed",
+                         run, white, run.parent / f"{run.name}_normalized_{stamp}")
+
+    def export_cube(self):
         """ENVI cube from the run's verified RAW16 frames (forward scan); raw files stay untouched."""
         chosen, dark = self._separate_dark(self.run_dir, "export raw counts without dark subtraction")
         if not chosen:
-            return None
-        try:
-            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")  # a new folder: earlier cubes are kept
-            hdr = export_envi(self.run_dir, self.run_dir.parent / f"{self.run_dir.name}_envi_{stamp}",
-                              white_session=Path(self.white_path.text()) if self.white_path.text().strip() else None,
-                              temperature_tolerance_c=self.temp_tolerance.value(), dark_session=dark)
-        except Exception as exc:
-            self.log_message.emit(f"ENVI export failed: {exc}")
-            QMessageBox.critical(self, "ENVI export failed", str(exc))
-            return None
-        self.log_message.emit(f"ENVI cube written to {hdr}")
-        return hdr
+            return
+        run, tolerance = self.run_dir, self.temp_tolerance.value()
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")  # a new folder: earlier cubes are kept
+        white = Path(self.white_path.text()) if self.white_path.text().strip() else None
+
+        def done(hdr):
+            self.last_cube = hdr
+            self.log_message.emit(f"ENVI cube written to {hdr}")
+        self._background(lambda: export_envi(run, run.parent / f"{run.name}_envi_{stamp}", white_session=white,
+                                             temperature_tolerance_c=tolerance, dark_session=dark),
+                         done, "ENVI export failed")
