@@ -26,6 +26,20 @@ def write_dark_reference(session: Session, wl, scans, integration_ms: float, cap
         "n_scans": len(raw), "measured_in_this_session": measured})
 
 
+def record_hdx_exposure(session: Session, hdx, wl, name: str) -> tuple[dict, np.ndarray]:
+    """One raw HDX exposure: checked against the axis `wl`, saved as `name`, hashed. Returns
+    (record, counts); the caller adds the record to the manifest and checkpoints. Scans and
+    stationary measurements both use it, so every saved exposure passes the same checks."""
+    started = utc_now()
+    axis, counts = hdx.acquire_raw()
+    if not np.array_equal(axis, wl) or counts.shape != wl.shape or not np.all(np.isfinite(counts)):
+        raise ValueError("Spectrometer returned invalid axis or intensity values")
+    finished = utc_now()
+    save_spectra(session.root / name, wavelength_nm=wl, raw_scans=counts[None, :],
+                 integration_ms=hdx.integration_time_ms, captured_at_utc=started)
+    return {**session.record(name), "started_utc": started, "finished_utc": finished}, counts
+
+
 def record_measurement(hdx, root: Path, integration_ms: float, count: int,
                        target_nm: float, dark: bool = False):
     if not isinstance(count, int) or count < 1 or not np.isfinite(target_nm):
@@ -64,14 +78,8 @@ def record_measurement(hdx, root: Path, integration_ms: float, count: int,
                 session.add_point(point)
             scans = []
             for index in range(count):
-                started = utc_now()
-                axis, counts = hdx.acquire_raw()
-                if not np.array_equal(axis, wl) or counts.shape != wl.shape or not np.all(np.isfinite(counts)):
-                    raise ValueError("Spectrometer returned invalid axis or intensity values")
                 name = f"{'dark' if dark else '0000_forward'}_exposure{index:04d}.npz"
-                save_spectra(root / name, wavelength_nm=wl, raw_scans=counts[None, :],
-                             integration_ms=hdx.integration_time_ms, captured_at_utc=started)
-                record = {**session.record(name), "started_utc": started, "finished_utc": utc_now()}
+                record, counts = record_hdx_exposure(session, hdx, wl, name)
                 if dark:
                     session.manifest["dark_exposures"].append(record)
                 else:

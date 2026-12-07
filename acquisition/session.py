@@ -14,6 +14,7 @@ Raw files are never modified after they are recorded; analysis reads them and wr
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -121,18 +122,47 @@ class Session:
     def _write(self):
         tmp = self.root / (MANIFEST + ".tmp")
         with tmp.open("w") as f:
-            json.dump(self.manifest, f, indent=2, allow_nan=False)
+            json.dump(self.manifest, f, allow_nan=False)  # compact: rewritten at every checkpoint
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(self.root / MANIFEST)
         sync_directory(self.root)
 
 
-def load_verified(root: Path) -> tuple[dict, list[dict], list[str]]:
+_VERIFIED: dict[Path, tuple[tuple, tuple]] = {}  # run root -> (directory stamp, verified result)
+
+
+def _directory_stamp(root: Path) -> tuple:
+    """Identity of every entry in the run folder (manifest, raw files, archive, orphans).
+    shortcut: recorded files live directly in the run folder (Session writes no subfolders);
+    a same-size in-place rewrite within the filesystem's timestamp resolution is not seen; pass
+    use_cache=False wherever originals are about to be destroyed."""
+    entries = []
+    for p in root.iterdir():
+        st = p.stat()
+        entries.append((p.name, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
+    return tuple(sorted(entries))
+
+
+def load_verified(root: Path, use_cache: bool = True) -> tuple[dict, list[dict], list[str]]:
     """Read a session for re-analysis. Returns (manifest, points whose every raw file and every
     reference they depend on verifies, problems). A raw file may be on disk or, after
     acquisition.archive, inside the run's checksummed archive.h5; read it with archive.load_raw. A run whose status is still "running" was
-    interrupted; its verified points are usable, nothing resumes automatically."""
+    interrupted; its verified points are usable, nothing resumes automatically.
+    Every file is fully SHA-256 checked; the result is reused within this process while no entry of
+    the run folder changed (size, mtime, ctime, inode). use_cache=False always re-hashes."""
+    key = Path(root).resolve()
+    stamp = _directory_stamp(key)
+    hit = _VERIFIED.get(key)
+    if use_cache and hit is not None and hit[0] == stamp:
+        return copy.deepcopy(hit[1])  # callers may extend problems or annotate points
+    result = _load_verified(root)
+    if _directory_stamp(key) == stamp:  # unchanged while hashing: safe to reuse
+        _VERIFIED[key] = (stamp, copy.deepcopy(result))
+    return result
+
+
+def _load_verified(root: Path) -> tuple[dict, list[dict], list[str]]:
     manifest = json.loads((root / MANIFEST).read_text())
     if manifest.get("format_version") not in (2, FORMAT_VERSION):
         raise ValueError(f"Unsupported manifest version {manifest.get('format_version')}")

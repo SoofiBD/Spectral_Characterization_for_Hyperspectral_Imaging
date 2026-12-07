@@ -13,7 +13,9 @@ def check_raw16(path: Path, frame: dict, max_intensity) -> dict:
     if pixels.dtype != np.dtype("uint16") or pixels.ndim != 2 or pixels.shape != (frame["height"], frame["width"]):
         raise CameraError("Camera driver did not return a valid RAW16 frame")
     saturated = int(np.count_nonzero(pixels >= max_intensity)) if max_intensity is not None else None
-    return {"dtype": "uint16", "shape": list(pixels.shape), "saturated_pixels": saturated}
+    # mean stored now, while the frame is in the page cache: displays need not read it again
+    return {"dtype": "uint16", "shape": list(pixels.shape), "saturated_pixels": saturated,
+            "mean_counts": float(pixels.mean(dtype=np.float64))}
 
 
 KINDS = {"camera_frame": "stationary frame; monochromator not used",

@@ -21,7 +21,9 @@ def camera_row(root: Path, point: dict) -> dict:
     """Display values for one verified camera point: mean counts of its repeat frames and the most
     saturated pixels in any of them (raw files are only read)."""
     recs = camera_frames(point["camera"])
-    means = [float(np.asarray(load_raw(root, r["file"], lazy=True)).mean(dtype=np.float64)) for r in recs]
+    # mean_counts is recorded with the frame (verified file); older runs read the frame
+    means = [r["mean_counts"] if "mean_counts" in r else
+             float(np.asarray(load_raw(root, r["file"], lazy=True)).mean(dtype=np.float64)) for r in recs]
     saturated = [r.get("saturated_pixels") for r in recs]
     return {"camera_mean_counts": float(np.mean(means)),
             "camera_saturated_pixels": None if None in saturated else max(saturated)}

@@ -97,6 +97,7 @@ class ASICameraClient:
         self._log = open(log_path, "ab") if log_path else subprocess.DEVNULL
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()  # one stdin writer at a time (close() runs inside _reply too)
         self.settings: dict | None = None
         self._abort_timer = None
         try:
@@ -160,8 +161,9 @@ class ASICameraClient:
             if self._proc.poll() is not None:
                 raise CameraError("Camera process is not running")
             try:
-                self._proc.stdin.write(line + "\n")
-                self._proc.stdin.flush()
+                with self._write_lock:
+                    self._proc.stdin.write(line + "\n")
+                    self._proc.stdin.flush()
             except OSError as exc:
                 raise CameraError(f"Camera pipe closed: {exc}") from exc
             return self._reply("OK", timeout)
@@ -222,8 +224,9 @@ class ASICameraClient:
     def close(self):
         if self._proc.poll() is None:
             try:
-                self._proc.stdin.write("QUIT\n")
-                self._proc.stdin.flush()
+                with self._write_lock:
+                    self._proc.stdin.write("QUIT\n")
+                    self._proc.stdin.flush()
             except OSError:
                 pass
             try:

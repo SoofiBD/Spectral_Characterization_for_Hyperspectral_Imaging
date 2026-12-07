@@ -128,7 +128,7 @@ def archive_run(root: Path, remove_originals: bool = False) -> Path:
     root = Path(root).resolve()
     if (root / ARCHIVE_INFO).exists():
         raise ValueError("Run is already archived")
-    manifest, _, problems = load_verified(root)
+    manifest, _, problems = load_verified(root, use_cache=False)  # originals may be removed below
     if manifest["status"] == "running":
         raise ValueError("Run has not finished; archive only finished runs")
     if problems:

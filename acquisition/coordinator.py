@@ -23,9 +23,8 @@ from typing import Callable
 import numpy as np
 
 from acquisition.camera_measurement import check_raw16
-from acquisition.hdx_measurement import store_dark, write_dark_reference
+from acquisition.hdx_measurement import record_hdx_exposure, store_dark, write_dark_reference
 from acquisition.session import Session, save_spectra, utc_now
-from devices.asi_camera import CameraError
 from devices.contracts import Camera, Spectrometer, scan_access
 from devices.monochromator import MOVE_TIMEOUT_S, MonochromatorController, MonochromatorError
 
@@ -83,13 +82,18 @@ class ScanCoordinator:
         self._camera_dark: dict | None = None
         self._abort = False
         self._stop = threading.Event()
+        self._exposing = False  # a camera exposure is running; guarded by _abort_lock
+        self._abort_lock = threading.Lock()
 
     def abort(self):
-        """Stop before the next move/exposure; a running camera exposure is cancelled."""
-        self._abort = True
+        """Stop before the next move/exposure; a running camera exposure is cancelled. The camera
+        process is ended only when an exposure is running: an idle camera stays usable."""
+        with self._abort_lock:
+            self._abort = True
+            exposing = self._exposing
         self._stop.set()
         self._set(State.STOPPING, "Waiting for active device I/O; motor motion is not physically stopped")
-        if self.camera is not None:
+        if exposing:
             self.camera.abort()
 
     def _set(self, state: State, detail: str = ""):
@@ -138,15 +142,19 @@ class ScanCoordinator:
         if self.p.get("kind") == "white" and not self.p["measure_dark"]:
             raise ValueError("A white-reference run requires a fresh dark measurement")
         self._set(State.PREPARING)
-        self.session = Session(self.session_dir, self._session_info())
+        try:
+            self.session = Session(self.session_dir, self._session_info())
+        except Exception as exc:
+            self._set(State.FAILED, str(exc))
+            raise
         try:
             self._check_abort()
             self._run()
             self._check_abort()
         except Exception as exc:
-            if self._abort and isinstance(exc, (ScanAborted, CameraError)):
+            if self._abort:  # any error after the operator's abort ends the run as aborted
                 self._set(State.STOPPING)
-                self.session.finish("aborted")
+                self.session.finish("aborted", None if isinstance(exc, ScanAborted) else str(exc))
                 self._set(State.ABORTED, f"{len(self.session.manifest['points'])} points kept")
                 return self.session
             self.session.finish("failed", str(exc))
@@ -240,7 +248,17 @@ class ScanCoordinator:
         """One camera RAW16 frame written to the session and hashed; returns its record."""
         s = self.session
         started = utc_now()
-        frame = self.camera.expose(s.root / name)
+        with self._abort_lock:
+            self._check_abort()
+            self._exposing = True
+        try:
+            frame = self.camera.expose(s.root / name)
+        finally:
+            with self._abort_lock:
+                self._exposing = False
+        if frame.get("settings") == s.manifest.get("camera_settings"):
+            # readers fall back to manifest["camera_settings"]; a copy per frame grows the manifest
+            frame = {k: v for k, v in frame.items() if k != "settings"}
         meta = check_raw16(s.root / name, frame, self.camera.info.get("max_intensity"))
         return {**frame, **meta, **s.record(name), "started_utc": started, "finished_utc": utc_now()}
 
@@ -249,16 +267,8 @@ class ScanCoordinator:
         wl = self.hdx.wavelengths
         for j in range(p["averages"]):
             self._check_abort()
-            started = utc_now()
-            axis, counts = self.hdx.acquire_raw()
-            if not np.array_equal(axis, wl) or counts.shape != wl.shape:
-                raise ValueError("Spectrometer wavelength axis or shape changed during scan")
-            finished = utc_now()
-            name = f"{stem}_exposure{j:04d}.npz"
-            save_spectra(s.root / name, wavelength_nm=wl, raw_scans=counts[None, :],
-                         integration_ms=self.hdx.integration_time_ms, captured_at_utc=started)
-            point["hdx_exposures"].append({**s.record(name), "started_utc": started,
-                                            "finished_utc": finished})
+            record, counts = record_hdx_exposure(s, self.hdx, wl, f"{stem}_exposure{j:04d}.npz")
+            point["hdx_exposures"].append(record)
             s.checkpoint()
             raw.append(counts)
         save_spectra(s.root / f"{stem}.npz", wavelength_nm=wl, raw_scans=np.asarray(raw),
@@ -302,14 +312,11 @@ class ScanCoordinator:
         scans = []
         s = self.session
         s.manifest["dark_exposures"] = []
+        wl = self.hdx.wavelengths
         for i in range(p["dark_averages"]):
             self._check_abort()
-            started = utc_now()
-            wl, counts = self.hdx.acquire_raw()
-            name = f"dark_exposure{i:04d}.npz"
-            save_spectra(s.root / name, wavelength_nm=wl, raw_scans=counts[None, :],
-                         integration_ms=self.hdx.integration_time_ms, captured_at_utc=started)
-            s.manifest["dark_exposures"].append(s.record(name))
+            record, counts = record_hdx_exposure(s, self.hdx, wl, f"dark_exposure{i:04d}.npz")
+            s.manifest["dark_exposures"].append(record)
             s.checkpoint()
             scans.append(counts)
         store_dark(self.hdx, scans, utc_now())
@@ -346,12 +353,14 @@ class ScanCoordinator:
                                        "simulated": self.hdx.is_simulated, "max_intensity": self.hdx.max_intensity}
         if self.camera is not None:
             devices["camera"] = {**self.camera.info, "simulated": self.camera.simulated}
+        repo = Path(__file__).resolve().parents[1]
         try:
-            revision = subprocess.check_output(["git", "rev-parse", "HEAD"],
-                cwd=Path(__file__).resolve().parents[1], text=True, stderr=subprocess.DEVNULL).strip()
-            dirty = bool(subprocess.check_output(["git", "diff", "HEAD", "--"],
-                cwd=Path(__file__).resolve().parents[1], stderr=subprocess.DEVNULL))
-        except (OSError, subprocess.CalledProcessError):
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True,
+                                               stderr=subprocess.DEVNULL, timeout=5).strip()
+            # exit status only: no diff text in memory; untracked files are not counted as dirty
+            dirty = subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=repo,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode != 0
+        except (OSError, subprocess.SubprocessError):
             revision, dirty = None, None
         parameters = {k: v for k, v in copy.deepcopy(self.p).items() if k not in ("sample", "note")}
         if self.camera is not None:

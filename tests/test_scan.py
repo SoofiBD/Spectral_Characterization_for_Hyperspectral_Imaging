@@ -708,6 +708,139 @@ def test_peak_search_window_and_saturated_summary():
     print("peak search window edge, out-of-range target and saturated summary OK")
 
 
+def test_abort_outside_exposure_keeps_camera_process():
+    """Abort while moving/settling: the idle camera process is not killed (only an exposure is)."""
+    tmp = Path(tempfile.mkdtemp())
+    coord, cam, states, _ = run(tmp, use_camera=True, measure_dark=False, settle_s=30)
+    t = threading.Thread(target=coord.run)
+    t.start()
+    end = time.monotonic() + 10
+    while coord.state != State.SETTLING and time.monotonic() < end:
+        time.sleep(0.01)
+    assert coord.state == State.SETTLING
+    coord.abort()
+    t.join(5)
+    try:
+        assert not t.is_alive() and states[-1] == State.ABORTED
+        assert coord.session.manifest["status"] == "aborted" and coord.session.manifest["error"] is None
+        assert cam.is_running, "abort outside an exposure must not end the camera process"
+        cam.configure(**{"exposure_us": 1000, "gain": 0, "offset": 0, "binning": 4})  # still usable
+    finally:
+        cam.close()
+    print("abort during settle keeps the camera process OK")
+
+
+def test_abort_classification_and_session_create_failure():
+    """After Abort any error ends the run as aborted (error kept); a session that cannot be
+    created ends in FAILED, not PREPARING."""
+    tmp = Path(tempfile.mkdtemp())
+    coord, _, states, _ = run(tmp, use_camera=False, measure_dark=False)
+    goto = coord.mono.goto
+    def timeout_after_abort(target, timeout):
+        if coord.session.manifest["points"]:
+            coord.abort()
+            raise MonochromatorError("injected timeout while stopping")
+        return goto(target, timeout)
+    coord.mono.goto = timeout_after_abort
+    session = coord.run()
+    assert session.manifest["status"] == "aborted" and states[-1] == State.ABORTED
+    assert session.manifest["error"] == "injected timeout while stopping"
+    coord, _, states, _ = run(tmp, use_camera=False)  # tmp/session already holds a session
+    try:
+        coord.run()
+        raise AssertionError("existing session overwritten")
+    except FileExistsError:
+        pass
+    assert coord.state == State.FAILED and states[-1] == State.FAILED
+    print("abort classification and session-create failure OK")
+
+
+def test_compact_manifest_and_frame_settings_not_repeated():
+    tmp = Path(tempfile.mkdtemp())
+    coord, cam, _, _ = run(tmp, stop=510, camera_frames=2)
+    try:
+        session = coord.run()
+    finally:
+        cam.close()
+    text = (session.root / "manifest.json").read_text()
+    assert "\n" not in text  # no indent
+    m = json.loads(text)
+    frames = [f for pt in m["points"] for f in pt["camera"]["frames"]]
+    frames += m["references"]["camera_dark"]["frames"]
+    assert frames and all("settings" not in f for f in frames)
+    assert m["references"]["camera_dark"]["settings"] == m["camera_settings"]  # dark keeps its own
+    assert isinstance(m["software"]["dirty"], (bool, type(None)))
+    # a frame whose settings differ from the session is still recorded with them
+    coord, cam, _, _ = run(Path(tempfile.mkdtemp()), stop=500)
+    expose = cam.expose
+    cam.expose = lambda path: {**expose(path), "settings": {**cam.settings, "gain": 1}}
+    try:
+        m = coord.run().manifest
+    finally:
+        cam.close()
+    assert m["points"][0]["camera"]["settings"]["gain"] == 1
+    print("compact manifest without repeated frame settings OK")
+
+
+def test_scan_rejects_nonfinite_hdx_counts():
+    tmp = Path(tempfile.mkdtemp())
+    coord, _, _, _ = run(tmp, use_camera=False, stop=500, measure_dark=False)
+    acquire = coord.hdx.acquire_raw
+    def nan_counts():
+        wl, values = acquire()
+        values = values.astype(float)
+        values[3] = np.nan
+        return wl, values
+    coord.hdx.acquire_raw = nan_counts
+    try:
+        coord.run()
+        raise AssertionError("NaN counts recorded as raw data")
+    except ValueError as exc:
+        assert "invalid axis or intensity" in str(exc)
+    assert coord.session.manifest["status"] == "failed"
+    assert not list(coord.session.root.glob("*_exposure*.npz"))
+    print("scan rejects non-finite HDX counts OK")
+
+
+def test_verified_cache_and_recorded_frame_mean():
+    import acquisition.session as session_mod
+    from analysis.session_analysis import camera_row
+    tmp = Path(tempfile.mkdtemp())
+    coord, cam, _, _ = run(tmp, use_camera=True, stop=510)
+    try:
+        session = coord.run()
+    finally:
+        cam.close()
+    root = session.root
+    hashed = []
+    original = session_mod.file_record
+    session_mod.file_record = lambda r, rel: hashed.append(rel) or original(r, rel)
+    try:
+        m, good, problems = load_verified(root)
+        assert hashed and not problems
+        hashed.clear()
+        problems.append("caller note")  # callers may change their copy
+        m2, good2, problems2 = load_verified(root)
+        assert not hashed and not problems2 and m2 == m and good2 == good
+        load_verified(root, use_cache=False)
+        assert hashed  # full re-hash on request
+        hashed.clear()
+        raw = root / good[0]["camera"]["file"]
+        data = raw.read_bytes()
+        raw.write_bytes(data[:-1] + bytes([data[-1] ^ 0xFF]))
+        _, good3, problems3 = load_verified(root)
+        assert hashed and any("checksum" in p for p in problems3) and len(good3) == len(good) - 1
+    finally:
+        session_mod.file_record = original
+    pt = good[1]
+    rec = pt["camera"]
+    actual = float(np.load(root / rec["file"]).mean(dtype=np.float64))
+    assert rec["mean_counts"] == actual and camera_row(root, pt)["camera_mean_counts"] == actual
+    legacy = {**pt, "camera": {k: v for k, v in rec.items() if k != "mean_counts"}}
+    assert camera_row(root, legacy)["camera_mean_counts"] == actual  # older runs: read the frame
+    print("verification cache and recorded frame mean OK")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
