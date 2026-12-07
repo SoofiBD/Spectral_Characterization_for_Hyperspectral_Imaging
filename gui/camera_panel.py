@@ -30,6 +30,10 @@ from gui.workers import run_task
 
 PREVIEW_PREFIX = "hsi_camera_preview_"  # per-connection temp folder, removed on disconnect/close
 LIVE_TEXT = {False: "▶  Start Live", True: "■  Stop Live"}
+# After a lost handle the SDK keeps failing ASIInitCamera (ASI error 16) until the device re-enumerates.
+RECONNECT_HINT = ("Camera lost. Unplug the camera USB cable and plug it back in (a direct USB3 port, no USB2 "
+                  "hub), wait about 10 s, then press Connect.")
+LOST_MARKERS = ("ASI error 16", "ASI error 4", "ASI error 5", "USB device disappeared", "camera handle lost")
 
 
 class CameraLiveThread(QThread):
@@ -48,6 +52,7 @@ class CameraLiveThread(QThread):
         self._lock = threading.Lock()
         self._latest = None
         self._settings = settings  # applied before the first preview frame
+        self._cooler: tuple[bool, int] | None = None
         self._save_root: tuple[Path, str] | None = None  # (folder, frame kind)
         self.frames = 0
 
@@ -57,6 +62,10 @@ class CameraLiveThread(QThread):
     def request_settings(self, settings: tuple):
         with self._lock:
             self._settings = settings
+
+    def request_cooler(self, on: bool, target_c: int):
+        with self._lock:
+            self._cooler = (on, target_c)
 
     def request_save(self, root: Path, kind: str = "camera_frame"):
         with self._lock:
@@ -71,10 +80,14 @@ class CameraLiveThread(QThread):
         while self._running:
             with self._lock:
                 settings, self._settings = self._settings, None
+                cooler, self._cooler = self._cooler, None
                 save, self._save_root = self._save_root, None
             try:
                 if settings is not None:
                     self.applied.emit(self.client.configure(*settings))
+                if cooler is not None:
+                    self.client.set_cooler(*cooler)
+                    self.applied.emit(self.client.settings)  # configured before the first frame
                 if save is not None:
                     try:
                         session = record_camera_frame(self.client, *save)
@@ -136,6 +149,7 @@ class CameraPanel(QWidget):
         self._stopping: set[CameraLiveThread] = set()
         self._busy = False
         self._external_busy = False
+        self._cooler_supported = False  # camera lists ASI_COOLER_ON (known after the first CONFIG)
         self._shown, self._fps_clock, self.fps = 0, time.monotonic(), 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(50)
@@ -165,6 +179,10 @@ class CameraPanel(QWidget):
                                 "by this application). Details of USB errors are in the camera log.")
         self.usb_lbl.hide()
         cf.addRow(self.usb_lbl)
+        self.reconnect_lbl = hint(RECONNECT_HINT)
+        set_state(self.reconnect_lbl, "warn")
+        self.reconnect_lbl.hide()
+        cf.addRow(self.reconnect_lbl)
 
         cfg = QGroupBox("Exposure (RAW16)")
         self.exp_spin = NumberSpinBox(decimals=3, minimum=0.001, maximum=3_600_000, value=100, suffix=" ms")
@@ -194,10 +212,21 @@ class CameraPanel(QWidget):
         sf.addRow(self.apply_btn)
         sf.addRow(self.applied_lbl)
         self.controls_lbl = hint("")
-        self.controls_lbl.setToolTip("Other SDK controls as the camera reports them. This application only reads "
-                                     "them; high-speed mode or a flip needs checking before measurements.")
+        self.controls_lbl.setToolTip("Sensor temperature and other SDK controls as the camera reports them. Only "
+                                     "the cooler is set here; high-speed mode or a flip needs checking before "
+                                     "measurements.")
         self.controls_lbl.hide()
         sf.addRow(self.controls_lbl)
+        self.cooler_chk = QCheckBox("Cooler on")
+        self.cooler_chk.setToolTip("TEC on/off (ASI_COOLER_ON). Never switched on automatically. Available once the "
+                                   "camera reports a cooler (Apply Settings or Start Live first). A dark only "
+                                   "matches frames at the same sensor temperature.")
+        self.target_spin = IntSpinBox(minimum=-40, maximum=30, value=0, suffix=" °C")
+        self.target_spin.setToolTip("Cooler target temperature (ASI_TARGET_TEMP)")
+        cooler_row = QHBoxLayout()
+        cooler_row.addWidget(self.cooler_chk)
+        cooler_row.addWidget(self.target_spin, 1)
+        sf.addRow("Cooler:", cooler_row)
 
         self.live_btn = QPushButton(LIVE_TEXT[False], checkable=True)
         self.live_btn.setObjectName("accent")
@@ -282,6 +311,8 @@ class CameraPanel(QWidget):
         # rejected by the camera, which would end the live view. ROI changes need Apply Settings.
         for w in (self.exp_spin, self.gain_spin, self.offset_spin, self.bin_spin):
             w.valueChanged.connect(self._auto_apply)
+        self.cooler_chk.toggled.connect(self._apply_cooler)
+        self.target_spin.valueChanged.connect(self._apply_cooler)
         for key, button in (("F5", self.live_btn), ("Ctrl+S", self.save_btn)):
             QShortcut(QKeySequence(key), self, lambda b=button: b.isVisible() and b.isEnabled() and b.click())
 
@@ -322,6 +353,8 @@ class CameraPanel(QWidget):
         self.live_btn.setEnabled(c and not self._external_busy and not self._busy and not self._stopping)
         self.save_btn.setEnabled(c and not self._external_busy and not self._busy and not self._stopping)
         self.dark_btn.setEnabled(self.save_btn.isEnabled())
+        self.cooler_chk.setEnabled(self.save_btn.isEnabled() and self._cooler_supported)
+        self.target_spin.setEnabled(self.cooler_chk.isEnabled())
         self.folder_btn.setEnabled(self.run_dir is not None)
         set_role(self.info_lbl, "statusOk" if c else "statusIdle")
         if self.image.image is not None:
@@ -363,6 +396,7 @@ class CameraPanel(QWidget):
 
         def ok(client):
             self.client = client
+            self.reconnect_lbl.hide()
             self.preview_dir = Path(tempfile.mkdtemp(prefix=PREVIEW_PREFIX))
             i = client.info
             self.info_lbl.setText(f"{i.get('model', '?')} S/N {i.get('serial') or '?'}"
@@ -376,6 +410,7 @@ class CameraPanel(QWidget):
         def fail(msg):
             self.info_lbl.setText(f"Connection failed: {msg}")
             self.log_message.emit(f"Camera connection failed: {msg}")
+            self.reconnect_lbl.setVisible(any(m in msg for m in LOST_MARKERS))
 
         def done():
             self._busy = False
@@ -405,8 +440,10 @@ class CameraPanel(QWidget):
             self.preview_dir = None
         self.info_lbl.setText("Not connected")
         self.applied_lbl.setText("Applied: —")
+        set_state(self.applied_lbl, "")
         self.usb_lbl.hide()
         self.controls_lbl.hide()
+        self._cooler_supported = False
         self.connection_changed.emit(False)
         self._update_state()
 
@@ -430,6 +467,7 @@ class CameraPanel(QWidget):
         if client is not None:
             client.close()  # process already ended: no QUIT wait; closes pipes and the log
         self._release_client()
+        self.reconnect_lbl.show()  # message only: the user replugs and presses Connect (no auto-retry)
 
     def shutdown(self):
         """Application exit: abort any exposure and end the camera process."""
@@ -450,16 +488,42 @@ class CameraPanel(QWidget):
         run_task(self.client.configure, *settings, on_result=self._show_applied,
                  on_error=self._command_failed, on_finished=self._command_done)
 
-    def _show_applied(self, s: dict):
-        self._show_usb(s)
+    def _apply_cooler(self, *_):
+        on, target = self.cooler_chk.isChecked(), self.target_spin.value()
+        if self._live is not None:
+            self._live.request_cooler(on, target)
+            return
+        if self.client is None or not self.cooler_chk.isEnabled():
+            return
+        client = self.client
+        self._busy = True
+        self._update_state()
+        run_task(client.set_cooler, on, target,
+                 on_result=lambda r: self._show_applied(client.settings) if client.settings else self._show_controls(r),
+                 on_error=self._command_failed, on_finished=self._command_done)
+
+    def _show_controls(self, s: dict):
         text, warn = controls_summary(s)
         self.controls_lbl.setText(text)
         self.controls_lbl.setVisible(bool(text))
         set_state(self.controls_lbl, "warn" if warn else "")
+        self._cooler_supported = (s.get("controls") or {}).get("cooler_on") is not None
+
+    def _show_applied(self, s: dict):
+        self._show_usb(s)
+        self._show_controls(s)
         x, y, w, h = s["roi"]
+        # The SDK may round a request (e.g. gain 98 -> 97); flag it, never change the form.
+        requested = (("exposure", round(self.exp_spin.value() * 1000), s["exposure_us"]),
+                     ("gain", self.gain_spin.value(), s["gain"]), ("offset", self.offset_spin.value(), s["offset"]),
+                     ("bin", self.bin_spin.value(), s["bin"]))
+        differ = [f"{name} {want}→{got}" for name, want, got in requested if want != got]
         self.applied_lbl.setText(f"Applied (camera): {s['exposure_us'] / 1000:g} ms, gain {s['gain']}, "
                                  f"offset {s['offset']}, bin {s['bin']}, ROI {x},{y} {w}×{h}, {s['format']}"
-                                 + (f", {s['temperature_c']:.1f} °C" if s.get("temperature_c") is not None else ""))
+                                 + (f", {s['temperature_c']:.1f} °C" if s.get("temperature_c") is not None else "")
+                                 + (f"\nDiffers from requested: {', '.join(differ)}" if differ else ""))
+        set_state(self.applied_lbl, "warn" if differ else "")
+        self._update_state()
 
     def _command_failed(self, msg: str):
         self.log_message.emit(f"Camera: {msg}")
@@ -552,6 +616,8 @@ class CameraPanel(QWidget):
             return
         frame, meta = latest
         self._shown_settings = meta.get("settings")
+        if self._shown_settings and meta.get("temperature_c") is not None:  # live sensor temperature
+            self._show_controls({**self._shown_settings, "temperature_c": meta["temperature_c"]})
         maximum = self.client.info.get("max_intensity", 65535) if self.client is not None else 65535
         if self.auto_chk.isChecked():  # display scaling only: the RAW16 array is never modified
             step = max(1, int(np.sqrt(frame.size / 250_000)))

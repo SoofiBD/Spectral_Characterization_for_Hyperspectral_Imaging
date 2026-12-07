@@ -3,9 +3,10 @@
 Boxes are (x0, y0, x1, y1) half-open pixel ranges in the stored RAW16 frame array
 (frame[y0:y1, x0:x1]); after binning / sensor ROI, so they are tied to the run's frame geometry.
 
-Uncertainty: every point has one frame, so temporal noise is not measured. The reported
-standard error is the pixel-to-pixel scatter inside the region divided by sqrt(n); it is a
-lower bound that ignores shot-noise correlation and calibration errors.
+Repeat frames of a point (camera_frames > 1) are averaged pixel by pixel (FrameMean); a pixel counts
+as saturated when it is saturated in any repeat. Uncertainty: temporal noise is not measured. The
+reported standard error is the pixel-to-pixel scatter inside the region (of the mean frame) divided
+by sqrt(n); it is a lower bound that ignores shot-noise correlation and calibration errors.
 
 Raw files are only read (memory-mapped); exports go to a new directory outside every
 acquisition directory and appear atomically (written to a hidden temporary directory first).
@@ -22,13 +23,28 @@ from pathlib import Path
 import numpy as np
 
 from acquisition.archive import load_raw
-from acquisition.session import MANIFEST, file_record, load_verified, utc_now
+from acquisition.session import MANIFEST, camera_frames, file_record, load_verified, utc_now
 from analysis.cube_export import _settings, _temperature, session_dark
 
 ROI_VERSION = "1"
 MIN_SNR = 3.0          # a denominator below MIN_SNR standard errors gives no ratio
 GEOMETRY_KEYS = ("bin", "roi")
 Box = tuple[int, int, int, int]
+
+
+class FrameMean:
+    """Read-only float64 mean of one point's repeat RAW16 frames; slicing reads only the sliced
+    part of each (memory-mapped or archived) frame."""
+
+    def __init__(self, frames: list):
+        self.frames = frames
+        self.shape, self.ndim, self.dtype = frames[0].shape, 2, np.dtype(np.float64)
+
+    def __getitem__(self, key):
+        return np.mean([np.asarray(f[key], dtype=np.float64) for f in self.frames], axis=0)
+
+    def __array__(self, dtype=None, copy=None):
+        return np.asarray(self[...], dtype=dtype)
 
 
 @dataclass
@@ -38,7 +54,7 @@ class CameraRun:
     points: list[dict]
     problems: list[str]
     dark: np.ndarray
-    frames: list[np.ndarray]
+    frames: list  # per point: its RAW16 frame, or a FrameMean of its repeats
     max_intensity: float | None
     temperature_tolerance_c: float
     dark_source: dict  # {"kind": "own" | "separate run" | "none", ...}
@@ -77,22 +93,25 @@ def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root:
     dark, ref, source = session_dark(root, manifest, dark_root)  # same rules as the ENVI export
     frames = []
     for point in points:
-        cam = point["camera"]
         label = f"frame {point['index']} ({point['target_nm']:g} nm {point['direction']})"
         if source["kind"] == "own" and "references" in point and "camera_dark" not in point["references"]:
             raise ValueError(f"{label} was recorded before the camera dark")
-        if _settings(cam.get("settings", manifest["camera_settings"])) != session:
-            raise ValueError(f"{label}: settings do not match the session")
-        frame = load_raw(root, cam["file"], lazy=True)  # memory-mapped or tile-wise from the archive
-        if frame.dtype != np.uint16 or frame.ndim != 2 or (frames and frame.shape != frames[0].shape):
-            raise ValueError(f"{label}: frame must be 2D RAW16 with the run's shape")
-        if dark is not None:
-            if cam["exposure_us"] != ref["exposure_us"]:
-                raise ValueError(f"{label}: exposure does not match the dark")
-            _temperature(ref.get("temperature_c"), cam.get("temperature_c"), temperature_tolerance_c)
-            if frame.shape != dark.shape:
-                raise ValueError(f"{label}: shape/dtype does not match the dark")
-        frames.append(frame)
+        repeats = []
+        for cam in camera_frames(point["camera"]):
+            if _settings(cam.get("settings", manifest["camera_settings"])) != session:
+                raise ValueError(f"{label}: settings do not match the session")
+            frame = load_raw(root, cam["file"], lazy=True)  # memory-mapped or tile-wise from the archive
+            if frame.dtype != np.uint16 or frame.ndim != 2 or (frames and frame.shape != frames[0].shape) \
+                    or (repeats and frame.shape != repeats[0].shape):
+                raise ValueError(f"{label}: frame must be 2D RAW16 with the run's shape")
+            if dark is not None:
+                if cam["exposure_us"] != ref["exposure_us"]:
+                    raise ValueError(f"{label}: exposure does not match the dark")
+                _temperature(ref.get("temperature_c"), cam.get("temperature_c"), temperature_tolerance_c)
+                if frame.shape != dark.shape:
+                    raise ValueError(f"{label}: shape/dtype does not match the dark")
+            repeats.append(frame)
+        frames.append(repeats[0] if len(repeats) == 1 else FrameMean(repeats))
     if dark is None:  # no dark: subtract zero, signals are raw counts
         dark = np.zeros(frames[0].shape, dtype=np.uint16)
     maximum = manifest.get("devices", {}).get("camera", {}).get("max_intensity")
@@ -144,8 +163,9 @@ def describe_pixel(settings: dict, shape, x: int, y: int) -> str:
 def region_stats(frame, dark, box: Box, max_intensity=None) -> dict:
     """Mean, pixel scatter, standard error and saturated-pixel count of frame - dark in one box."""
     x0, y0, x1, y1 = box
-    raw = np.asarray(frame[y0:y1, x0:x1])
-    signal = raw.astype(np.float64) - np.asarray(dark[y0:y1, x0:x1], dtype=np.float64)
+    raws = [np.asarray(f[y0:y1, x0:x1]) for f in getattr(frame, "frames", [frame])]
+    raw = np.max(raws, axis=0)  # saturation: a pixel saturated in any repeat
+    signal = np.mean(raws, axis=0, dtype=np.float64) - np.asarray(dark[y0:y1, x0:x1], dtype=np.float64)
     n = signal.size
     std = float(signal.std(ddof=1)) if n > 1 else float("nan")
     return {"mean": float(signal.mean()), "std": std, "sem": std / math.sqrt(n) if n > 1 else float("nan"),
@@ -371,7 +391,7 @@ def export(run: CameraRun, boxes, out_dir: Path, white: CameraRun | None = None,
                      ("dark-subtracted" if run.has_dark else "raw (no dark subtracted)")
                      + " stored RAW16 counts per pixel; no white correction",
             "box_convention": "frame[y0:y1, x0:x1] of the stored frame array (after binning/sensor ROI)",
-            "uncertainty": ("*_sem = pixel scatter / sqrt(n) within the region of one frame; ratio errors by "
+            "uncertainty": ("*_sem = pixel scatter / sqrt(n) within the region of one (mean) frame; ratio errors by "
                             f"first-order propagation; ratio is NaN when the denominator < {MIN_SNR:g} sem"),
             "forward_backward": f"backward - forward of {key} at equal set wavelength; z = diff / combined sem",
             "preset": roi_preset(run, boxes),
@@ -399,10 +419,13 @@ def _json_default(value):
 def _provenance(run: CameraRun) -> dict:
     m = run.manifest
     return {"session": str(run.root), "manifest": file_record(run.root, MANIFEST), "status": m["status"],
-            "kind": run.kind, "camera": m["devices"].get("camera"), "camera_settings": m["camera_settings"],
+            "kind": run.kind, "sample": m.get("sample", ""), "note": m.get("note", ""),
+            "camera": m["devices"].get("camera"), "camera_settings": m["camera_settings"],
             "dark_source": run.dark_source, "max_intensity": run.max_intensity,
             "frames": [{"index": p["index"], "direction": p["direction"], "target_nm": p["target_nm"],
-                        "file": p["camera"]["file"], "sha256": p["camera"]["sha256"]} for p in run.points],
+                        "file": p["camera"]["file"], "sha256": p["camera"]["sha256"],
+                        "repeats": [{"file": r["file"], "sha256": r["sha256"]} for r in camera_frames(p["camera"])]}
+                       for p in run.points],
             "excluded_problems": run.problems}
 
 def list_runs(data_dir: Path) -> list[dict]:
@@ -425,9 +448,10 @@ def list_runs(data_dir: Path) -> list[dict]:
                         "channels": m.get("channels", []), "points": len(points), "camera_points": len(camera),
                         "range_nm": (min(nms), max(nms)) if nms else None,
                         "directions": sorted({p["direction"] for p in points}),
-                        "camera_dark": "camera_dark" in m.get("references", {}), "error": None})
+                        "camera_dark": "camera_dark" in m.get("references", {}),
+                        "sample": m.get("sample", ""), "error": None})
         except (OSError, ValueError, KeyError, TypeError) as exc:
             out.append({"path": path, "name": path.name, "status": "unreadable", "error": str(exc),
                         "kind": None, "channels": [], "points": 0, "camera_points": 0, "range_nm": None,
-                        "directions": [], "camera_dark": False, "created_utc": None})
+                        "directions": [], "camera_dark": False, "created_utc": None, "sample": ""})
     return out

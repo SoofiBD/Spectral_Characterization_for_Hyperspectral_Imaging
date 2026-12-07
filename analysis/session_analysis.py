@@ -2,7 +2,7 @@
 from pathlib import Path
 import numpy as np
 from acquisition.archive import load_raw
-from acquisition.session import load_verified
+from acquisition.session import camera_frames, load_verified
 from analysis.spectral_analysis import analyze_spectrum, peak_repeatability
 
 
@@ -18,11 +18,13 @@ def analyze_raw(wl, raw, target, direction, reported, dark=None, saturation=6553
 
 
 def camera_row(root: Path, point: dict) -> dict:
-    """Display values for one verified camera frame (raw file is only read)."""
-    cam = point["camera"]
-    frame = np.asarray(load_raw(root, cam["file"], lazy=True))
-    return {"camera_mean_counts": float(frame.mean(dtype=np.float64)),
-            "camera_saturated_pixels": cam.get("saturated_pixels")}
+    """Display values for one verified camera point: mean counts of its repeat frames and the most
+    saturated pixels in any of them (raw files are only read)."""
+    recs = camera_frames(point["camera"])
+    means = [float(np.asarray(load_raw(root, r["file"], lazy=True)).mean(dtype=np.float64)) for r in recs]
+    saturated = [r.get("saturated_pixels") for r in recs]
+    return {"camera_mean_counts": float(np.mean(means)),
+            "camera_saturated_pixels": None if None in saturated else max(saturated)}
 
 
 def load_results(root: Path, point_spectra: dict | None = None, include_camera: bool = False):

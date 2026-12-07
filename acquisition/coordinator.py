@@ -1,7 +1,8 @@
 """Scan coordinator: the single owner of the monochromator during a scan.
 
 Per point: GOTO -> OK:DONE (with timeout) -> check the reported position -> settle -> optional HDX
-raw exposures -> camera RAW16 frame -> written and hashed -> manifest updated -> point done.
+raw exposures -> camera RAW16 frame(s) -> written and hashed -> manifest updated -> point done.
+With camera_frames > 1 every repeat is its own raw file; readers average them (never combined on disk).
 The camera is the primary channel; the HDX is optional (hdx=None). At least one channel is required.
 Acquisition is sequential (HDX, then camera); simultaneous exposure is not implemented.
 """
@@ -131,6 +132,9 @@ class ScanCoordinator:
         for key, default in (("position_tolerance_nm", POSITION_TOLERANCE_NM), ("move_timeout_s", MOVE_TIMEOUT_S)):
             if not math.isfinite(self.p.get(key, default)) or self.p.get(key, default) < 0:
                 raise ValueError(f"Invalid {key}")
+        if self.camera is not None and (not isinstance(self.p.get("camera_frames", 1), int)
+                                        or not 1 <= self.p.get("camera_frames", 1) <= 20):
+            raise ValueError("Camera frames per point must be 1-20")
         if self.p.get("kind") == "white" and not self.p["measure_dark"]:
             raise ValueError("A white-reference run requires a fresh dark measurement")
         self._set(State.PREPARING)
@@ -219,17 +223,26 @@ class ScanCoordinator:
         if self.camera is not None:
             if self.camera.simulated and hasattr(self.camera, "set_scene"):
                 self.camera.set_scene(w, False, p.get("kind") == "white")
-            started = utc_now()
-            frame = self.camera.expose(s.root / f"{stem}.npy")
-            meta = check_raw16(s.root / f"{stem}.npy", frame, self.camera.info.get("max_intensity"))
-            point["camera"] = {**frame, **meta, **s.record(f"{stem}.npy"),
-                               "started_utc": started, "finished_utc": utc_now()}
-            s.checkpoint()
+            n = p.get("camera_frames", 1)
+            frames = []
+            for j in range(n):  # every repeat is recorded as soon as it is written
+                self._check_abort()
+                frames.append(self._expose(f"{stem}.npy" if n == 1 else f"{stem}_frame{j:04d}.npy"))
+                point["camera"] = {**frames[0], "frames": frames} if n > 1 else frames[0]
+                s.checkpoint()
         self._check_abort()
         self._set(State.SAVING, f"{direction}: {w:g} nm")
         point.update(status="complete", finished_utc=utc_now())
         s.checkpoint()
         self.on_point(point, wl, raw)
+
+    def _expose(self, name: str) -> dict:
+        """One camera RAW16 frame written to the session and hashed; returns its record."""
+        s = self.session
+        started = utc_now()
+        frame = self.camera.expose(s.root / name)
+        meta = check_raw16(s.root / name, frame, self.camera.info.get("max_intensity"))
+        return {**frame, **meta, **s.record(name), "started_utc": started, "finished_utc": utc_now()}
 
     def _hdx_point(self, point: dict, stem: str, w: float, reported: float, raw: list):
         p, s = self.p, self.session
@@ -271,9 +284,12 @@ class ScanCoordinator:
                 self._check_abort()
                 if self.camera.simulated and hasattr(self.camera, "set_scene"):
                     self.camera.set_scene(p["start"], True, False)
-                self._camera_dark = self.camera.expose(self.session.root / "camera_dark.npy")
-                self._camera_dark.update(check_raw16(self.session.root / "camera_dark.npy", self._camera_dark,
-                                                     self.camera.info.get("max_intensity")))
+                n = p.get("camera_frames", 1)
+                darks = []
+                for j in range(n):  # the dark takes as many frames as each point
+                    self._check_abort()
+                    darks.append(self._expose("camera_dark.npy" if n == 1 else f"camera_dark_{j:04d}.npy"))
+                self._camera_dark = {**darks[0], "frames": darks} if n > 1 else darks[0]
                 self._record_references()
         finally:
             if sim:
@@ -315,8 +331,7 @@ class ScanCoordinator:
                                  getattr(self.hdx, "dark_captured_utc", None), bool(self.p["measure_dark"]))
         if self._camera_dark is not None and "camera_dark" not in s.manifest["references"]:
             # Settings travel with the reference so analysis can refuse a mismatched dark
-            s.set_reference("camera_dark", {**self._camera_dark, **s.record("camera_dark.npy"),
-                                            "settings": s.manifest["camera_settings"]})
+            s.set_reference("camera_dark", {**self._camera_dark, "settings": s.manifest["camera_settings"]})
         # White (flat) references are separate measurements and are not taken by this scan.
 
     def _session_info(self) -> dict:
@@ -338,6 +353,10 @@ class ScanCoordinator:
                 cwd=Path(__file__).resolve().parents[1], stderr=subprocess.DEVNULL))
         except (OSError, subprocess.CalledProcessError):
             revision, dirty = None, None
-        return {"parameters": copy.deepcopy(self.p), "channels": self.channels, "devices": devices,
+        parameters = {k: v for k, v in copy.deepcopy(self.p).items() if k not in ("sample", "note")}
+        if self.camera is not None:
+            parameters.setdefault("camera_frames", 1)
+        return {"sample": str(self.p.get("sample") or ""), "note": str(self.p.get("note") or ""),
+                "parameters": parameters, "channels": self.channels, "devices": devices,
                 "software": {"revision": revision, "dirty": dirty, "python": sys.version.split()[0], "numpy": np.__version__,
                              "platform": platform.platform()}}

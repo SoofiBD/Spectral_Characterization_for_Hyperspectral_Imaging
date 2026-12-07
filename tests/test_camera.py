@@ -16,6 +16,7 @@ import numpy as np
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from acquisition.session import file_record, load_verified
+from devices.asi_camera import CameraError
 from gui.qt_bootstrap import prepare_qt
 
 
@@ -98,8 +99,24 @@ def main():
         cam.apply_btn.click()
         wait(app, lambda: "bin 2" in cam.applied_lbl.text() and cam.image.image is not None
              and cam.image.image.shape == (1504, 1504), what="applied settings")
-        assert cam.controls_lbl.text().startswith("SDK (read-only): gamma 50, high-speed off")
-        assert cam.controls_lbl.property("state") == ""
+        assert cam.controls_lbl.text().startswith("SDK: gamma 50, high-speed off")
+        assert "sensor 21.5 °C" in cam.controls_lbl.text() and cam.controls_lbl.property("state") == ""
+        assert cam.applied_lbl.property("state") == ""
+        # SDK rounded a request (lab: gain 98 -> 97): warn and name the field, form unchanged
+        cam._show_applied({**cam.client.settings, "gain": cam.gain_spin.value() - 1})
+        assert cam.applied_lbl.property("state") == "warn" and "gain 100→99" in cam.applied_lbl.text()
+        assert cam.gain_spin.value() == 100
+        cam._show_applied(cam.client.settings)
+        assert cam.applied_lbl.property("state") == ""
+        # Cooler: off by default, set during live view through the live thread, recorded in the settings
+        assert cam.cooler_chk.isEnabled() and not cam.cooler_chk.isChecked()
+        assert cam.client.settings["controls"]["cooler_on"]["value"] == 0
+        cam.target_spin.setValue(-5)
+        cam.cooler_chk.setChecked(True)
+        wait(app, lambda: "cooler ON → -5 °C" in cam.controls_lbl.text(), what="cooler on")
+        assert cam.client.settings["controls"]["cooler_on"]["value"] == 1
+        cam.cooler_chk.setChecked(False)
+        wait(app, lambda: "cooler off" in cam.controls_lbl.text(), what="cooler off")
         displayed = cam.image.image.copy()
         cam.auto_chk.setChecked(False)  # contrast is display-only
         # Manual levels: the histogram region sets display levels; they persist over new live frames.
@@ -282,11 +299,21 @@ def main():
         log_hint = f"(camera log: {lost_log})"
         assert stopped.endswith(log_hint) and released.endswith(log_hint), logs
         assert "last USB path: USB3 camera, USB3 host, bandwidth 40% (read-only)" in released, released
+        assert not cam.reconnect_lbl.isHidden() and "Unplug" in cam.reconnect_lbl.text()
+        # Connect after a lost handle fails with ASI error 16: the replug guidance stays, no retry
+        def init_error(**_):
+            raise CameraError("ASIInitCamera: general error (ASI error 16)")
+        factory, cam.camera_factory = cam.camera_factory, init_error
+        cam.connect_btn.click()
+        wait(app, lambda: not cam.busy and "ASI error 16" in cam.info_lbl.text(), what="failed connect")
+        assert cam.client is None and not cam.reconnect_lbl.isHidden()
+        cam.camera_factory = factory
         print("camera loss during live view handled OK")
 
         # 7) Close while live: exposure aborted, preview folder removed, process ended.
         cam.connect_btn.click()
         wait(app, lambda: cam.client is not None and cam.live_btn.isEnabled(), what="connect before close")
+        assert cam.reconnect_lbl.isHidden()
         client, folder = cam.client, cam.preview_dir
         cam.exp_spin.setValue(3000)
         cam.live_btn.setChecked(True)

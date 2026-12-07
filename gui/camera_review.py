@@ -21,7 +21,7 @@ COLORS = {"a": "#24b4ff", "b": "#ffb547", "ratio": "#d983d9", "flag": "#ff4d4d"}
 
 class RunPicker(QDialog):
     """List run manifests from the data folder, with a file picker for other locations."""
-    COLUMNS = ("Run", "Created (UTC)", "Status", "Kind", "Channels", "Points", "Camera", "Range (nm)",
+    COLUMNS = ("Run", "Sample", "Created (UTC)", "Status", "Kind", "Channels", "Points", "Camera", "Range (nm)",
                "Directions", "Camera dark")
 
     def __init__(self, data_dir: Path, parent=None, kind: str | None = None, current: Path | None = None,
@@ -65,7 +65,7 @@ class RunPicker(QDialog):
             self.table.insertRow(row)
             span = "" if r["range_nm"] is None else f"{r['range_nm'][0]:g}–{r['range_nm'][1]:g}"
             status = f"unreadable: {r['error']}" if r["error"] else r["status"]
-            values = (r["name"], (r["created_utc"] or "")[:19], status, r["kind"] or "", "+".join(r["channels"]),
+            values = (r["name"], r["sample"], (r["created_utc"] or "")[:19], status, r["kind"] or "", "+".join(r["channels"]),
                       r["points"], r["camera_points"], span, "+".join(r["directions"]),
                       "yes" if r["camera_dark"] else "no")
             for col, value in enumerate(values):
@@ -125,6 +125,12 @@ class CameraReview(QDialog):
                  if dark["kind"] == "separate run" else
                  "No camera dark: signals are RAW counts including the camera offset and dark current; "
                  "white correction is not available."]
+        m = self.run.manifest
+        if m.get("sample") or m.get("note"):
+            notes.insert(0, f"Sample: {m.get('sample') or '—'}" + (f"   Note: {m['note']}" if m.get("note") else ""))
+        repeats = m.get("parameters", {}).get("camera_frames", 1)
+        if repeats > 1:
+            notes.append(f"Each wavelength shows the mean of its {repeats} recorded frames.")
         notes.append("Zoom in (mouse wheel) to see single pixels; ROI statistics use every pixel.")
         if self.run.problems:
             notes.append(f"Only verified frames are used; {len(self.run.problems)} recovery warning(s).")
@@ -258,10 +264,11 @@ class CameraReview(QDialog):
         if pixel is None or not 0 <= index < len(self.run.frames):
             return None
         x, y = pixel
-        raw, dark = int(self.run.frames[index][y, x]), int(self.run.dark[y, x])
+        # float: with repeat frames raw (and dark) are means of the repeats
+        raw, dark = float(self.run.frames[index][y, x]), float(self.run.dark[y, x])
         saturated = self.run.max_intensity is not None and raw >= self.run.max_intensity
         text = (f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}: "
-                f"raw {raw}, dark {dark}, signal {raw - dark}" + ("  SATURATED" if saturated else ""))
+                f"raw {raw:g}, dark {dark:g}, signal {raw - dark:g}" + ("  SATURATED" if saturated else ""))
         self.pixel_lbl.setText(text)
         return text
 

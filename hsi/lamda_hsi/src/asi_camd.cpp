@@ -5,10 +5,12 @@
 //                                                | ERROR <msg> (then exit)
 //   CONFIG <exp_us> <gain> <offset> <bin> <x> <y> <w> <h>
 //                                             -> OK {json applied settings}   (w/h = 0: full frame)
-//                                                "controls": read-only SDK values (never set here)
+//                                                "controls": SDK values read back (only COOLER sets any)
+//   COOLER <on 0|1> <target_c>                -> OK {"temperature_c", "controls"}  (sets ASI_TARGET_TEMP and
+//                                                ASI_COOLER_ON; ERROR if the camera has no cooler)
 //   EXPOSE <path>                             -> OK {json frame info}         (RAW16 written as .npy)
 //   QUIT                                      -> exits
-// Any failure replies "ERROR <msg>"; a failed CONFIG/EXPOSE after which the SDK enumerates no
+// Any failure replies "ERROR <msg>"; a failed CONFIG/EXPOSE/COOLER after which the SDK enumerates no
 // camera adds "USB device disappeared" and the process exits (code 2); one after which the SDK
 // reports the camera handle closed/removed adds "camera handle lost" and exits (code 3). SIGTERM/SIGINT aborts a running exposure, replies
 // "ERROR aborted" and exits. This process never touches the monochromator serial port.
@@ -102,9 +104,23 @@ void writeNpy(const std::string& path, const std::vector<std::uint8_t>& data, in
   if (synced != 0) throw std::runtime_error("cannot sync frame directory");
 }
 
-// Read-only telemetry for provenance and USB diagnosis. Only getControl is called: this process never
-// sets these controls (e.g. no automatic bandwidth change). null = not listed in the camera's control
-// caps (unsupported) or unreadable.
+bool hasControl(const mc::Camera& cam, ASI_CONTROL_TYPE type) {
+  const auto& caps = cam.controls();
+  return std::any_of(caps.begin(), caps.end(), [type](const mc::ControlDescriptor& d) { return d.type == type; });
+}
+
+void setChecked(mc::Camera& cam, ASI_CONTROL_TYPE type, long value) {
+  try {
+    cam.setControl(type, value);
+  } catch (const mc::AsiError& e) {
+    throw std::runtime_error(std::string(mc::Camera::controlName(type)) + " value " + std::to_string(value) +
+                             " rejected: " + e.what());
+  }
+}
+
+// Telemetry for provenance and USB diagnosis. Only getControl is called here: this process never sets
+// these controls on its own (e.g. no automatic bandwidth change; the cooler only on an explicit COOLER).
+// null = not listed in the camera's control caps (unsupported) or unreadable.
 std::string readOnlyControls(const mc::Camera& cam) {
   static const std::pair<const char*, ASI_CONTROL_TYPE> kControls[] = {
       {"bandwidth_overload", ASI_BANDWIDTHOVERLOAD},
@@ -119,16 +135,13 @@ std::string readOnlyControls(const mc::Camera& cam) {
       {"fan_on", ASI_FAN_ON},
       {"anti_dew_heater", ASI_ANTI_DEW_HEATER},
   };
-  const auto& caps = cam.controls();
   std::ostringstream o;
   o << "{";
   bool first = true;
   for (const auto& [name, type] : kControls) {
     o << (first ? "" : ", ") << "\"" << name << "\": ";
     first = false;
-    const bool listed = std::any_of(caps.begin(), caps.end(),
-                                    [type = type](const mc::ControlDescriptor& d) { return d.type == type; });
-    if (!listed) {
+    if (!hasControl(cam, type)) {
       o << "null";
       continue;
     }
@@ -157,17 +170,9 @@ std::string configure(mc::Camera& cam, std::istringstream& args) {
   if (h == 0) h = (static_cast<int>(info.MaxHeight) / bin) & ~1;  // ASI: height % 2 == 0
   cam.setRoi({w, h, bin, ASI_IMG_RAW16});
   cam.setStartPos({x, y});
-  const auto setControl = [&cam](ASI_CONTROL_TYPE type, long value) {
-    try {
-      cam.setControl(type, value);
-    } catch (const mc::AsiError& e) {
-      throw std::runtime_error(std::string(mc::Camera::controlName(type)) + " value " +
-                               std::to_string(value) + " rejected: " + e.what());
-    }
-  };
-  setControl(ASI_EXPOSURE, expUs);
-  setControl(ASI_GAIN, gain);
-  setControl(ASI_OFFSET, offset);
+  setChecked(cam, ASI_EXPOSURE, expUs);
+  setChecked(cam, ASI_GAIN, gain);
+  setChecked(cam, ASI_OFFSET, offset);
   // Report what the camera actually applied, not what was requested
   const mc::RoiFormat r = cam.getRoi();
   const mc::StartPos p = cam.getStartPos();
@@ -179,6 +184,17 @@ std::string configure(mc::Camera& cam, std::istringstream& args) {
     << ", \"format\": \"" << mc::Camera::imageTypeName(r.imageType) << "\""
     << ", \"temperature_c\": " << tempJson(cam) << ", \"controls\": " << readOnlyControls(cam) << "}";
   return o.str();
+}
+
+std::string cooler(mc::Camera& cam, std::istringstream& args) {
+  int on;
+  long targetC;
+  if (!(args >> on >> targetC) || (on != 0 && on != 1)) throw std::runtime_error("COOLER needs: on(0|1) target_c");
+  if (!hasControl(cam, ASI_COOLER_ON) || !hasControl(cam, ASI_TARGET_TEMP))
+    throw std::runtime_error("camera has no cooler control");
+  setChecked(cam, ASI_TARGET_TEMP, targetC);
+  setChecked(cam, ASI_COOLER_ON, on);
+  return "{\"temperature_c\": " + tempJson(cam) + ", \"controls\": " + readOnlyControls(cam) + "}";
 }
 
 std::string expose(mc::Camera& cam, const std::string& path) {
@@ -278,7 +294,7 @@ int main(int argc, char** argv) {
   }
   const unsigned rawMaximum = ((1u << info.BitDepth) - 1u) << (16 - info.BitDepth);
   std::ostringstream ready;
-  ready << "{\"protocol_version\": 3, \"model\": \"" << jsonEscape(info.Name) << "\", \"serial\": \""
+  ready << "{\"protocol_version\": 4, \"model\": \"" << jsonEscape(info.Name) << "\", \"serial\": \""
         << jsonEscape(cam->serialNumber().value_or("")) << "\", \"sdk\": \""
         << jsonEscape(mc::CameraManager::sdkVersion()) << "\", \"max_width\": " << info.MaxWidth
         << ", \"max_height\": " << info.MaxHeight << ", \"bit_depth\": " << info.BitDepth
@@ -298,6 +314,8 @@ int main(int argc, char** argv) {
     try {
       if (cmd == "CONFIG") {
         reply("OK " + configure(*cam, args));
+      } else if (cmd == "COOLER") {
+        reply("OK " + cooler(*cam, args));
       } else if (cmd == "EXPOSE") {
         std::string path;
         std::getline(args >> std::ws, path);
@@ -316,7 +334,7 @@ int main(int argc, char** argv) {
       // is reported once and the process exits; the client releases it (no retry, no new process).
       std::string fatal;
       int code = 0;
-      if (cmd == "CONFIG" || cmd == "EXPOSE") {
+      if (cmd == "CONFIG" || cmd == "EXPOSE" || cmd == "COOLER") {
         if (ASIGetNumOfConnectedCameras() == 0) {
           fatal = "USB device disappeared (SDK reports 0 cameras connected)";
           code = 2;

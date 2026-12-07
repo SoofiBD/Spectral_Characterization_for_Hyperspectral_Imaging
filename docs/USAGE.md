@@ -91,10 +91,16 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    the image is computed from a decimated copy; with *Auto contrast* off, drag its region to set the
    black/white display levels. Pointing at the image shows the raw value and the sensor position
    (frame pixel × bin + ROI start). The connection card shows the USB path reported by the SDK
-   (a USB3 camera on a USB2 host is highlighted) and, after **Apply Settings**, the read-only SDK
-   values of bandwidth, gamma, high-speed mode, flip, hardware/mono bin and cooler/fan/anti-dew where
-   the camera offers them. The application never changes these controls; high-speed mode or a flip is
-   highlighted because it changes the ADC depth or the frame geometry.
+   (a USB3 camera on a USB2 host is highlighted) and, after **Apply Settings**, the SDK values of
+   bandwidth, gamma, high-speed mode, flip, hardware/mono bin, sensor temperature and cooler/fan/anti-dew
+   where the camera offers them. The application changes none of these except the cooler; high-speed mode
+   or a flip is highlighted because it changes the ADC depth or the frame geometry. **Cooler on** and the
+   target °C (enabled once the camera reports a cooler, i.e. after Apply Settings or Start Live) set
+   `ASI_COOLER_ON`/`ASI_TARGET_TEMP`; the cooler is never switched on automatically, is not switched off
+   on disconnect, and its state is recorded in each manifest's `controls`. If the applied exposure, gain,
+   offset or bin differs from the form, the *Applied* line is highlighted and names the fields. After a
+   lost camera (USB disappeared, handle lost) or an ASI error 16 on Connect, the tab asks to unplug and
+   replug the camera (direct USB3 port, no USB2 hub), wait about 10 s and connect again.
    **Stop Live** returns immediately; the current exposure finishes in the background (closing the
    window aborts it). **Save Raw Frame** and **Take Dark…** are the only ways the tab writes data: the next
    RAW16 frame goes to `data/camera_frame_<timestamp>/` (`frame_0000.npy` + `manifest.json` with device
@@ -118,11 +124,12 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
 4. **HSI Scan tab:** select the channels: **Camera — primary** (default; uses the Camera tab
    settings) and/or **HDX spectrometer (optional)** (averages, integration, HDX dark averages). The
    monochromator must be connected (the scan moves it); the HDX only when its box is ticked. Set start,
-   stop, step, settling time and an optional backward scan, then click Start. If the Camera tab is
+   stop, step, settling time, an optional backward scan, **Frames per point** (camera, 1–20; the scan dark
+   takes as many) and an optional **Sample** name and **Note** (stored in the manifest), then click Start. If the Camera tab is
    connected, Start stops its live view, the scan waits until the last preview exposure has finished and
    then uses the same camera process (one owner at a time); otherwise the scan opens its own camera
    process and closes it afterwards. Each point runs `GOTO:<nm>`, waits for `OK:DONE`, takes the
-   optional HDX spectra and then one camera frame. Without the HDX no spectra, peaks, FWHM or SNR are
+   optional HDX spectra and then the camera frame(s). Without the HDX no spectra, peaks, FWHM or SNR are
    produced: the table shows the camera mean counts and saturated pixels, and the PDF report and
    white-normalized spectra (HDX features) are disabled; ENVI export and Open run work. Plots and the table update live, and you can
    abort at any time. Abort prevents subsequent work; an active monochromator move is allowed to finish
@@ -141,13 +148,14 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      to it as `data/run_<timestamp>_summary.csv` (CSV export refuses run folders);
      `dark.npz` and one numbered `.npz` per scan point preserve the full HDX wavelength axis
      and every uncorrected exposure; `camera_dark.npy` and one numbered `.npy` per point hold the
-     untouched RAW16 camera frames. `manifest.json` (see below) records settings, devices,
+     untouched RAW16 camera frames (with N > 1 frames per point: `camera_dark_0000.npy`… and
+     `<nnnn>_<dir>_<nm>nm_frame0000.npy`…; analysis averages the verified repeats, files are never combined). `manifest.json` (see below) records settings, devices,
      timestamps and the SHA-256 of every raw file. Every HDX exposure is written and recorded immediately, followed by the per-point aggregate
      and camera frame. Completed and partial points survive interruption; raw paths cannot be overwritten.
    * **ENVI Cube** writes `data/run_<timestamp>_envi_<stamp>/cube.hdr|raw|json` (a new folder per export; float32 BSQ,
      forward points, camera dark subtracted) from the verified raw frames. For a run without its own
      dark it offers a separate **Take Dark…** run (same checks as in the review) or raw counts.
-     `cube.hdr` (cube version 4) also lists band names, reported wavelengths, units, direction, dark
+     `cube.hdr` (cube version 5, with `camera frames per point`) also lists band names, reported wavelengths, units, direction, dark
      source (own / separate run / none), dark/white status, camera model,
      serial, SDK, exposure, gain, offset, binning, ROI, ADC bit depth, RAW16 saturation level and the
      manifest SHA-256, all copied from the verified manifest; `cube.json` keeps the full records.
@@ -190,10 +198,12 @@ are kept.
 
 `manifest.json` (`format_version` 3; version 2 remains readable) is rewritten atomically after each exposure and point update. It holds `status`
 (`running` while a scan is in progress; a `running` manifest that is left behind means the run was
-interrupted), parameters, device identity (port, HDX model/serial, camera model/serial/SDK),
+interrupted), `sample` and `note` (may be empty; absent in older runs), parameters (including `camera_frames`), device identity (port, HDX model/serial, camera model/serial/SDK),
 applied camera settings (exposure, gain, offset, bin, ROI, format, temperature), references
 (`hdx_dark`, `camera_dark` with their settings) and one entry per point (target/reported
-wavelength, UTC times, file names, sizes, SHA-256). `acquisition.session.load_verified(dir)`
+wavelength, UTC times, file names, sizes, SHA-256). With several camera frames per point, `points[i].camera`
+and `references.camera_dark` hold the first frame's record plus a `frames` list of every repeat; with one
+frame the shape is unchanged. `acquisition.session.load_verified(dir)`
 re-checks every file and returns only the points that verify. Nothing resumes automatically.
 Optional white-reference runs can be acquired separately and selected for camera ENVI correction or separate white-normalized spectrometer exports. See [validation and calibration](VALIDATION.md).
 
@@ -205,8 +215,8 @@ camera: the Camera tab's live view and a scan never use it at the same time. Bui
 cmake -S hsi/lamda_hsi -B hsi/lamda_hsi/build
 cmake --build hsi/lamda_hsi/build --target asi_camd
 ```
-The Python client requires protocol version 3 (USB path in `READY`, read-only `controls` in the
-`CONFIG` reply); rebuild `asi_camd` after updating. In simulation mode `devices/sim_camd.py` speaks the
+The Python client requires protocol version 4 (USB path in `READY`, `controls` in the `CONFIG` reply,
+`COOLER <on 0|1> <target_c>` command); rebuild `asi_camd` after updating. In simulation mode `devices/sim_camd.py` speaks the
 same protocol. Other programs that open the camera or the monochromator port (for example the old
 ImGui controller from the separate `lamda_hsi` repository) must not run while this application is
 connected.

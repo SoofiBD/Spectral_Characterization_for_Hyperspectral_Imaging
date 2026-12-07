@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from acquisition.session import MANIFEST, file_record, load_verified, sync_directory, utc_now
+from acquisition.session import MANIFEST, file_record, load_verified, recorded_files, sync_directory, utc_now
 
 ARCHIVE = "archive.h5"
 ARCHIVE_INFO = "archive.json"
@@ -96,12 +96,8 @@ def archived_records(root: Path) -> tuple[dict, str | None]:
 
 
 def _recorded(manifest: dict) -> dict[str, str]:
-    """Every raw file recorded in the manifest -> its recorded sha256."""
-    recs = list(manifest["references"].values()) + list(manifest.get("dark_exposures", []))
-    for point in manifest["points"]:
-        recs += [point[k] for k in ("hdx", "camera") if k in point]
-        recs += point.get("hdx_exposures", [])
-    return {r["file"]: r["sha256"] for r in recs}
+    """Every raw file recorded in the manifest (every camera repeat frame too) -> its recorded sha256."""
+    return {r["file"]: r["sha256"] for r in recorded_files(manifest)}
 
 
 def _write(group, name: str, arr: np.ndarray):

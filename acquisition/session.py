@@ -6,6 +6,7 @@ Layout (all paths in the manifest are relative to the session root):
     camera_dark.npy          camera background frame (RAW16), same settings as the scan frames
     NNNN_<dir>_<nm>nm.npz    HDX raw exposures for one point
     NNNN_<dir>_<nm>nm.npy    camera RAW16 frame for one point
+    NNNN_<dir>_<nm>nm_frameJJJJ.npy, camera_dark_JJJJ.npy   repeat frames (camera_frames > 1)
     camera.log               camera process stderr
 
 Raw files are never modified after they are recorded; analysis reads them and writes elsewhere.
@@ -56,6 +57,23 @@ def file_record(root: Path, rel: str) -> dict:
     with (root / rel).open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     return {"file": rel, "bytes": (root / rel).stat().st_size, "sha256": digest}
+
+
+def camera_frames(rec: dict) -> list[dict]:
+    """Every repeat frame record of a camera record (point["camera"] or references["camera_dark"]).
+    With repeats the record is the first frame plus "frames" (all of them); older runs have one."""
+    return rec.get("frames", [rec])
+
+
+def recorded_files(manifest: dict) -> list[dict]:
+    """Every raw file record in a manifest (references, HDX darks, every point exposure/frame)."""
+    recs = [r for ref in manifest["references"].values() for r in camera_frames(ref)]
+    recs += manifest.get("dark_exposures", [])
+    for point in manifest["points"]:
+        recs += [point["hdx"]] if "hdx" in point else []
+        recs += camera_frames(point["camera"]) if "camera" in point else []
+        recs += point.get("hdx_exposures", [])
+    return recs
 
 
 def _check_record(root: Path, rec: dict) -> str | None:
@@ -135,16 +153,17 @@ def load_verified(root: Path) -> tuple[dict, list[dict], list[str]]:
 
     bad_refs = set()
     for name, ref in manifest["references"].items():
-        if (p := check(ref)) is not None:
-            problems.append(f"reference {name}: {p}")
-            bad_refs.add(name)
+        for rec in camera_frames(ref):
+            if (p := check(rec)) is not None:
+                problems.append(f"reference {name}: {p}")
+                bad_refs.add(name)
     for rec in manifest.get("dark_exposures", []):
         if (problem := check(rec)) is not None:
             problems.append(f"dark exposure: {problem}")
     good = []
     for pt in manifest["points"]:
-        point_problems = [p for key in ("hdx", "camera") if key in pt
-                          if (p := check(pt[key])) is not None]
+        recs = ([pt["hdx"]] if "hdx" in pt else []) + (camera_frames(pt["camera"]) if "camera" in pt else [])
+        point_problems = [p for rec in recs if (p := check(rec)) is not None]
         point_problems += [f"depends on invalid reference {r}" for r in pt.get("references", [])
                            if r in bad_refs or r not in manifest["references"]]
         for rec in pt.get("hdx_exposures", []):
@@ -158,11 +177,7 @@ def load_verified(root: Path) -> tuple[dict, list[dict], list[str]]:
             problems += [f"point {pt['index']}: {p}" for p in point_problems]
         else:
             good.append(pt)
-    recorded = {r["file"] for r in manifest["references"].values()}
-    recorded.update(r["file"] for r in manifest.get("dark_exposures", []))
-    for point in manifest["points"]:
-        recorded.update(point[k]["file"] for k in ("hdx", "camera") if k in point)
-        recorded.update(r["file"] for r in point.get("hdx_exposures", []))
+    recorded = {r["file"] for r in recorded_files(manifest)}
     orphans = sorted(p.name for p in root.iterdir() if p.suffix in (".npz", ".npy", ".tmp") and p.name not in recorded)
     if orphans:
         problems.append("unrecorded files (not trusted automatically): " + ", ".join(orphans))

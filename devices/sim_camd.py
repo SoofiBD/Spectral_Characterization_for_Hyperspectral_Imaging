@@ -39,7 +39,7 @@ def main():
     cfg = None
     scene = (500.0, False, False)
     usb2_host = bool(os.environ.get("SIM_CAMD_USB2_HOST"))  # tests: USB3 camera on a USB2 path
-    reply("READY " + json.dumps({"protocol_version": 3, "model": "ZWO ASI533MM Pro (simulated)", "serial": "SIM0000",
+    reply("READY " + json.dumps({"protocol_version": 4, "model": "ZWO ASI533MM Pro (simulated)", "serial": "SIM0000",
                                  "sdk": "sim", "max_width": MAX_W, "max_height": MAX_H,
                                  "bit_depth": 14, "max_intensity": 65532, "raw16_alignment": "msb", "pixel_um": 3.76,
                                  "usb3_camera": True, "usb3_host": not usb2_host}))
@@ -64,6 +64,13 @@ def main():
                        "roi": [x, y, w, h], "format": "RAW16", "temperature_c": 21.5,
                        "controls": SIM_CONTROLS}
                 reply("OK " + json.dumps(cfg))
+            elif cmd == "COOLER":
+                on, target = map(int, rest.split())
+                if on not in (0, 1):
+                    raise ValueError("COOLER needs: on(0|1) target_c")
+                SIM_CONTROLS["cooler_on"] = {"value": on, "auto": False}
+                SIM_CONTROLS["target_temp_c"] = {"value": target, "auto": False}
+                reply("OK " + json.dumps({"temperature_c": 21.5, "controls": SIM_CONTROLS}))
             elif cmd == "EXPOSE":
                 if cfg is None:
                     raise RuntimeError("CONFIG first (RAW16 required)")

@@ -28,14 +28,14 @@ from devices.ocean_hdx import OceanHDXController  # noqa: E402
 BOXES = ((100, 100, 300, 300), (400, 400, 700, 700))
 
 
-def scan(parent: Path, kind: str) -> Path:
+def scan(parent: Path, kind: str, camera_frames: int = 1) -> Path:
     st = SimulationState()
     mono, hdx = MonochromatorController(st), OceanHDXController(st)
     mono.connect("SIMULATED")
     hdx.connect(simulate=True)
     cam = ASICameraClient(simulate=True, log_path=parent / "camera.log")
     params = dict(start=500, stop=520, step=10, averages=2, integration_ms=6, settle_s=0, backward=True,
-                  measure_dark=True, dark_averages=2, kind=kind,
+                  measure_dark=True, dark_averages=2, kind=kind, camera_frames=camera_frames,
                   camera={"exposure_us": 2000, "gain": 100, "offset": 50, "bin": 4, "roi": (0, 0, 0, 0)})
     try:
         return ScanCoordinator(mono, hdx, params, parent / "run", cam).run().root
@@ -73,7 +73,11 @@ def analyses(sample: Path, white: Path, out: Path) -> dict:
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="archive-test-"))
     (tmp / "s").mkdir(), (tmp / "w").mkdir()
-    sample, white = scan(tmp / "s", "sample"), scan(tmp / "w", "white")
+    # sample: 3 repeat frames per point (and dark); white: one frame (the pre-repeat manifest shape)
+    sample, white = scan(tmp / "s", "sample", camera_frames=3), scan(tmp / "w", "white")
+    repeats = {r["file"] for p in json.loads((sample / "manifest.json").read_text())["points"]
+               for r in p["camera"]["frames"]}
+    assert len(repeats) == 3 * 5 and "frames" not in json.loads((white / "manifest.json").read_text())["points"][0]["camera"]
     before = analyses(sample, white, tmp / "before")
     raw_bytes = sum(p.stat().st_size for p in sample.glob("*.np[yz]"))
 
@@ -92,6 +96,7 @@ def main():
         assert not list(root.glob("*.np[yz]")) and (root / ARCHIVE).is_file()
         info = json.loads((root / ARCHIVE_INFO).read_text())
         assert info["originals_removed"] and info["entries"]
+        assert root != sample or repeats | {f"camera_dark_{j:04d}.npy" for j in range(3)} <= set(info["entries"])
         manifest, good, problems = load_verified(root)
         assert not problems and len(good) == len(manifest["points"]), problems
     archived = (sample / ARCHIVE).stat().st_size

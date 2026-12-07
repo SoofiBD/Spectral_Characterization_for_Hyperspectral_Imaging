@@ -60,8 +60,9 @@ ASI_ERROR_CODE ASIGetControlValue(int,ASI_CONTROL_TYPE t,long* v,ASI_BOOL* a){
 ASI_ERROR_CODE ASISetControlValue(int,ASI_CONTROL_TYPE t,long v,ASI_BOOL){
  if(const char* e=std::getenv("FAKE_ASI_REJECT_CONTROL"))
   if(t==static_cast<ASI_CONTROL_TYPE>(std::atoi(e)))return ASI_ERROR_GENERAL_ERROR;
- // The daemon sets only exposure/gain/offset; any other set (bandwidth, cooler, flip, ...) fails the test.
- if(t!=ASI_EXPOSURE&&t!=ASI_GAIN&&t!=ASI_OFFSET)return ASI_ERROR_GENERAL_ERROR;
+ // The daemon sets exposure/gain/offset (CONFIG) and cooler on/target (COOLER) only; any other set
+ // (bandwidth, flip, ...) fails the test.
+ if(t!=ASI_EXPOSURE&&t!=ASI_GAIN&&t!=ASI_OFFSET&&t!=ASI_COOLER_ON&&t!=ASI_TARGET_TEMP)return ASI_ERROR_GENERAL_ERROR;
  controls[t]=v;return ASI_SUCCESS;
 }
 ASI_ERROR_CODE ASISetROIFormat(int,int w,int h,int b,ASI_IMG_TYPE t){

@@ -42,7 +42,7 @@ def with_camera(root):
     try:
         assert cam.info['sdk']=='fake-sdk-test-only'
         assert cam.info['max_intensity']==65532
-        assert cam.info['protocol_version']==3 and cam.info['usb3_camera'] is True and cam.info['usb3_host'] is True
+        assert cam.info['protocol_version']==4 and cam.info['usb3_camera'] is True and cam.info['usb3_host'] is True
         applied=cam.configure(2000,100,50,1,(0,0,64,32))
         # read-only telemetry: the fake SDK rejects any bandwidth set, so this also proves none is sent
         assert applied['controls']['bandwidth_overload']=={'value':40,'auto':False},applied
@@ -50,9 +50,19 @@ def with_camera(root):
         assert set(applied['controls'])=={'bandwidth_overload','gamma','high_speed_mode','flip','hardware_bin',
                                           'mono_bin','cooler_on','cooler_power_perc','target_temp_c','fan_on',
                                           'anti_dew_heater'},applied
-        assert driver.controls_summary(applied)==('SDK (read-only): gamma 50, high-speed off, hardware bin off, '
-                                                  'mono bin off, flip none, cooler off, 0% power',False)
+        assert driver.controls_summary(applied)==('SDK: gamma 50, high-speed off, hardware bin off, mono bin off, '
+                                                  'flip none, sensor 21.5 °C, cooler off, 0% power',False)
         assert driver.usb_summary(cam.info,applied)==('USB3 camera, USB3 host, bandwidth 40% (read-only)',False)
+        # COOLER sets only cooler on/target (the fake SDK rejects any other set) and the state reaches settings
+        cooled=cam.set_cooler(True,-10)
+        assert cooled['controls']['cooler_on']['value']==1 and cooled['controls']['target_temp_c']['value']==-10
+        assert cam.settings['controls']['cooler_on']['value']==1 and cam.settings['gain']==100
+        try:
+            cam._command('COOLER 2 0',driver.COMMAND_TIMEOUT_S)
+            raise AssertionError('bad COOLER accepted')
+        except driver.CameraError as exc:
+            assert 'COOLER needs' in str(exc) and cam.is_running,exc
+        cam.set_cooler(False,0)
         cam.expose(root/'raw.npy')
         raw=np.load(root/'raw.npy')
         assert raw.dtype==np.uint16 and raw.shape==(32,64)

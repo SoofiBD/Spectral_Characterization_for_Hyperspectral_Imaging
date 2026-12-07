@@ -20,15 +20,17 @@ KINDS = {"camera_frame": "stationary frame; monochromator not used",
          "camera_dark": "stationary dark frame; light blocked by the operator; monochromator not used"}
 
 
-def record_camera_frame(camera, root: Path, kind: str = "camera_frame") -> Session:
+def record_camera_frame(camera, root: Path, kind: str = "camera_frame", sample: str = "",
+                        note: str = "") -> Session:
     """Expose one RAW16 frame with the applied settings into a new session folder (no monochromator).
-    kind "camera_dark" marks a separately recorded dark that analysis can match to runs without one."""
+    kind "camera_dark" marks a separately recorded dark that analysis can match to runs without one.
+    sample/note are free text stored at the manifest top level (empty allowed)."""
     if kind not in KINDS:
         raise ValueError(f"Unknown frame kind {kind!r}")
     if camera.settings is None:
         raise CameraError("Apply camera settings first")
     session = Session(root, {
-        "kind": kind,
+        "kind": kind, "sample": sample, "note": note,
         "parameters": {"kind": kind, "simulation": camera.simulated, "camera": dict(camera.settings),
                        "target_source": KINDS[kind]},
         "devices": {"camera": {**camera.info, "simulated": camera.simulated}},

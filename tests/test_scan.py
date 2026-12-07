@@ -77,7 +77,7 @@ def test_single_point_end_to_end():
     h = read_envi_header(hdr)
     cam, settings = manifest["devices"]["camera"], manifest["camera_settings"]
     assert (h["samples"], h["lines"], h["bands"], h["data type"], h["interleave"]) == ("64", "32", "1", "4", "bsq")
-    assert h["cube version"] == "4" and h["units"] == "counts" and h["dark subtracted"] == "true"
+    assert h["cube version"] == "5" and h["units"] == "counts" and h["dark subtracted"] == "true"
     assert h["dark source"] == "own"
     assert h["wavelength"] == ["500"] and h["band names"] == ["forward 500 nm"] and h["reported wavelength"] == ["500"]
     assert h["sensor type"] == cam["model"] and h["camera serial"] == cam["serial"] == "SIM0000"
@@ -86,7 +86,7 @@ def test_single_point_end_to_end():
     assert [int(v) for v in h["camera roi"]] == settings["roi"] and h["camera format"] == "RAW16"
     assert int(h["adc bit depth"]) == cam["bit_depth"] and int(h["raw16 saturation"]) == cam["max_intensity"]
     info = json.loads((tmp / "cube" / "cube.json").read_text())
-    assert info["cube_version"] == "4" and h["manifest sha256"] == info["manifest_sha256"]
+    assert info["cube_version"] == "5" and h["manifest sha256"] == info["manifest_sha256"]
     assert info["camera"] == cam
     from analysis.cube_export import _text
     assert _text("run {a}\nb") == "run (a) b"  # braces/newlines would break the header syntax
@@ -623,6 +623,69 @@ def test_envi_with_separate_dark_run():
         except ValueError as exc:
             assert why in str(exc), exc
     print("ENVI with a separate Take Dark run: subtraction, provenance and mismatch checks OK")
+
+
+def test_camera_repeat_frames_and_sample():
+    """3 frames per point (and dark): each its own verified raw file; readers use their mean."""
+    from analysis import roi_analysis as ra
+    from analysis.session_analysis import camera_row
+    tmp = Path(tempfile.mkdtemp())
+    mono = MonochromatorController(SimulationState())
+    mono.connect("SIMULATED")
+    cam = ASICameraClient(simulate=True, log_path=tmp / "camera.log")
+    try:
+        root = ScanCoordinator(mono, None, camera_params(stop=510, camera_frames=3, sample="lamel+bant",
+                                                         note="test note"), tmp / "session", cam).run().root
+        single = ScanCoordinator(mono, None, camera_params(stop=500), tmp / "single", cam).run().root
+        try:
+            ScanCoordinator(mono, None, camera_params(camera_frames=21), tmp / "bad", cam).run()
+            raise AssertionError("21 frames per point accepted")
+        except ValueError as exc:
+            assert "1-20" in str(exc), exc
+    finally:
+        cam.close()
+    m, good, problems = load_verified(root)
+    assert m["status"] == "complete" and len(good) == 2 and not problems, problems
+    assert (m["sample"], m["note"]) == ("lamel+bant", "test note") and "sample" not in m["parameters"]
+    assert m["parameters"]["camera_frames"] == 3
+    dark_ref = m["references"]["camera_dark"]
+    assert [r["file"] for r in dark_ref["frames"]] == [f"camera_dark_{j:04d}.npy" for j in range(3)]
+    assert dark_ref["file"] == dark_ref["frames"][0]["file"] and dark_ref["settings"]
+    load = lambda recs: np.stack([np.load(root / r["file"]) for r in recs])
+    dark = load(dark_ref["frames"]).mean(axis=0)
+    for pt in good:
+        recs = pt["camera"]["frames"]
+        assert len(recs) == 3 and len({r["sha256"] for r in recs}) == 3 and pt["camera"]["file"] == recs[0]["file"]
+        assert all(r["file"].endswith(f"_frame{j:04d}.npy") for j, r in enumerate(recs))
+        assert abs(camera_row(root, pt)["camera_mean_counts"] - load(recs).mean()) < 1e-9
+    # ROI analysis and ENVI: mean of the frames minus mean of the dark frames
+    run = ra.load_camera_run(root)
+    box = (0, 0, 64, 32)
+    rows = ra.analyze(run, (box, (10, 10, 20, 20)))
+    hdr = export_envi(root, tmp / "envi")
+    cube = np.fromfile(hdr.parent / "cube.raw", dtype="<f4").reshape(2, 32, 64)
+    for i, (pt, row) in enumerate(zip(sorted(good, key=lambda p: p["target_nm"]), rows)):
+        mean = load(pt["camera"]["frames"]).mean(axis=0)
+        assert abs(row["a_mean"] - (mean - dark).mean()) < 1e-9, (row["a_mean"], (mean - dark).mean())
+        assert np.allclose(cube[i], mean - dark, atol=1e-3)
+    h, info = read_envi_header(hdr), json.loads((hdr.parent / "cube.json").read_text())
+    assert h["camera frames per point"] == "3" and info["camera_frames_per_point"] == 3
+    assert len(info["bands"][0]["frames"]) == 3
+    assert {r["sample"] for r in ra.list_runs(tmp) if r["name"] == "session"} == {"lamel+bant"}
+    # a tampered repeat invalidates its point (and only its point)
+    bad = good[0]["camera"]["frames"][2]["file"]
+    data = np.load(root / bad)
+    data[0, 0] ^= 1
+    (root / bad).unlink()
+    np.save(root / bad, data)
+    _, still, problems = load_verified(root)
+    assert len(still) == 1 and any(bad in p for p in problems), problems
+    # single-frame runs keep the original manifest shape: no "frames" list, same file names
+    sm, sgood, sproblems = load_verified(single)
+    assert not sproblems and "frames" not in sgood[0]["camera"] and "frames" not in sm["references"]["camera_dark"]
+    assert sgood[0]["camera"]["file"] == "0000_forward_500nm.npy" and sm["sample"] == "" and sm["note"] == ""
+    assert read_envi_header(export_envi(single, tmp / "envi1"))["camera frames per point"] == "1"
+    print("camera repeat frames (3 per point + dark), means, ENVI, tamper check and sample/note OK")
 
 
 def test_peak_search_window_and_saturated_summary():

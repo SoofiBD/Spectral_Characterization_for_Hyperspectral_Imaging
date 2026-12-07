@@ -23,7 +23,7 @@ SIM_CAMD = [sys.executable, str(Path(__file__).with_name("sim_camd.py"))]
 STARTUP_TIMEOUT_S = 15.0
 COMMAND_TIMEOUT_S = 10.0
 READOUT_MARGIN_S = 30.0  # added to the exposure time before an EXPOSE counts as hung
-PROTOCOL_VERSION = 3  # 3: READY reports usb3_camera/usb3_host; CONFIG reports read-only "controls"
+PROTOCOL_VERSION = 4  # 3: READY reports usb3_camera/usb3_host; CONFIG reports "controls"; 4: COOLER command
 
 
 def usb_summary(info: dict, settings: dict | None = None) -> tuple[str, bool]:
@@ -46,8 +46,8 @@ FLIP_NAMES = {0: "none", 1: "horizontal", 2: "vertical", 3: "both"}
 
 
 def controls_summary(settings: dict | None) -> tuple[str, bool]:
-    """Read-only SDK control values from a CONFIG reply, and whether one needs attention: high-speed
-    mode may change the ADC depth (saturation level) and a flip changes frame geometry."""
+    """SDK control values and sensor temperature from a CONFIG/COOLER reply, and whether one needs attention:
+    high-speed mode may change the ADC depth (saturation level) and a flip changes frame geometry."""
     c = (settings or {}).get("controls") or {}
     if not c:
         return "", False
@@ -63,6 +63,8 @@ def controls_summary(settings: dict | None) -> tuple[str, bool]:
     if value("flip") is not None:
         parts.append(f"flip {FLIP_NAMES.get(value('flip'), value('flip'))}")
     warn = bool(value("high_speed_mode")) or bool(value("flip"))
+    if settings.get("temperature_c") is not None:
+        parts.append(f"sensor {settings['temperature_c']:.1f} °C")
     if value("cooler_on") is not None:
         cooler = "cooler ON" if value("cooler_on") else "cooler off"
         if value("cooler_on") and value("target_temp_c") is not None:
@@ -73,7 +75,7 @@ def controls_summary(settings: dict | None) -> tuple[str, bool]:
     for name, label in (("fan_on", "fan"), ("anti_dew_heater", "anti-dew")):
         if value(name) is not None:
             parts.append(f"{label} {'ON' if value(name) else 'off'}")
-    return "SDK (read-only): " + ", ".join(parts), warn
+    return "SDK: " + ", ".join(parts), warn
 
 
 class CameraError(Exception):
@@ -172,6 +174,14 @@ class ASICameraClient:
             f"CONFIG {int(exposure_us)} {int(gain)} {int(offset)} {int(binning)} {x} {y} {w} {h}",
             COMMAND_TIMEOUT_S)
         return self.settings
+
+    def set_cooler(self, on: bool, target_c: int) -> dict:
+        """Set the TEC (ASI_COOLER_ON, ASI_TARGET_TEMP); returns the read-back temperature and controls.
+        They are merged into `settings`, so frames recorded afterwards carry the cooler state."""
+        reply = self._command(f"COOLER {int(bool(on))} {int(target_c)}", COMMAND_TIMEOUT_S)
+        if self.settings is not None:
+            self.settings = {**self.settings, **reply}
+        return reply
 
     def set_scene(self, wavelength_nm: float, dark: bool, white: bool = False):
         if not self.simulated:

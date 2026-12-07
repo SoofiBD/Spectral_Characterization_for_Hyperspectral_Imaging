@@ -132,11 +132,17 @@ def test_gui():
     cp.start_spin.setValue(500)
     cp.stop_spin.setValue(520)
     cp.bwd_chk.setChecked(False)
+    cp.cam_frames_spin.setValue(2)
+    cp.sample_edit.setText("lamel+bant")
+    assert "6 camera frames (2 per point) + 2 dark" in cp.plan_lbl.text(), cp.plan_lbl.text()
     cp.start_btn.click()
     wait_until(app, lambda: cp.worker is None and len(cp.rows) == 3, timeout=120)
     manifest = json.loads((cp.run_dir / "manifest.json").read_text())
     assert manifest["status"] == "complete" and "camera_dark" in manifest["references"]
     assert all(pt["camera"]["width"] == 752 for pt in manifest["points"])
+    assert manifest["sample"] == "lamel+bant" and manifest["note"] == "" and manifest["parameters"]["camera_frames"] == 2
+    assert all(len(pt["camera"]["frames"]) == 2 for pt in manifest["points"])
+    assert len(manifest["references"]["camera_dark"]["frames"]) == 2
     hdr = cp.export_cube()
     assert hdr and "bands = 3" in hdr.read_text(), hdr
     print("camera scan + ENVI OK:", hdr)

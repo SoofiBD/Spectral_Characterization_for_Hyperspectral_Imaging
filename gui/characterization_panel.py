@@ -304,7 +304,14 @@ class CharacterizationPanel(QWidget):
         self.dark_avg_spin = IntSpinBox(minimum=1, maximum=500, value=20)
         self.white_chk = QCheckBox("This scan measures a white reference")
         self.white_chk.setToolTip("Labels the run as a white reference for later normalization")
+        self.sample_edit = QLineEdit()
+        self.sample_edit.setPlaceholderText("e.g. lamel+bant (optional)")
+        self.sample_edit.setToolTip("Stored in the run manifest as 'sample'; the folder name is not changed")
+        self.note_edit = QLineEdit()
+        self.note_edit.setPlaceholderText("Optional")
         f = QFormLayout(pg_box)
+        f.addRow("Sample:", self.sample_edit)
+        f.addRow("Note:", self.note_edit)
         f.addRow("Start:", self.start_spin)
         f.addRow("Stop:", self.stop_spin)
         f.addRow("Step:", self.step_spin)
@@ -329,8 +336,14 @@ class CharacterizationPanel(QWidget):
         self.cam_settings_lbl.setWordWrap(True)
         cam_link = QLabel('<a href="camera" style="color:#56c2dc">Edit on the Camera tab</a>')
         cam_link.linkActivated.connect(lambda name: self.show_tab(name))
+        self.cam_frames_spin = IntSpinBox(minimum=1, maximum=20, value=1)
+        self.cam_frames_spin.setToolTip("Raw frames recorded per wavelength (and for the dark); "
+                                        "each is its own file, analysis uses their mean")
         cf = QVBoxLayout(cam_box)
         cf.addWidget(self.cam_settings_lbl)
+        frames_row = QFormLayout()
+        frames_row.addRow("Frames per point:", self.cam_frames_spin)
+        cf.addLayout(frames_row)
         cf.addWidget(cam_link)
 
         # HDX: optional comparison / test channel
@@ -343,7 +356,8 @@ class CharacterizationPanel(QWidget):
         hf.addRow("Integration:", self.int_spin)
         hf.addRow("Dark averages:", self.dark_avg_spin)
         self.dark_chk.toggled.connect(lambda on: self.dark_avg_spin.setEnabled(on))
-        for w in (self.start_spin, self.stop_spin, self.step_spin, self.avg_spin, self.dark_avg_spin):
+        for w in (self.start_spin, self.stop_spin, self.step_spin, self.avg_spin, self.dark_avg_spin,
+                  self.cam_frames_spin):
             w.valueChanged.connect(self._update_plan)
         for w in (self.bwd_chk, self.dark_chk, self.cam_box, self.hdx_box):
             w.toggled.connect(self._update_plan)
@@ -489,7 +503,9 @@ class CharacterizationPanel(QWidget):
             return
         parts = []
         if self.cam_box.isChecked():
-            parts.append(f"{n} camera frame{'' if n == 1 else 's'}" + (" + 1 dark" if self.dark_chk.isChecked() else ""))
+            k = self.cam_frames_spin.value()
+            parts.append(f"{n * k} camera frame{'' if n * k == 1 else 's'}" + (f" ({k} per point)" if k > 1 else "")
+                         + (f" + {k} dark" if self.dark_chk.isChecked() else ""))
         if self.hdx_box.isChecked():
             parts.append(f"{exposures} HDX exposures" +
                          (f" + {self.dark_avg_spin.value()} dark" if self.dark_chk.isChecked() else ""))
@@ -585,7 +601,8 @@ class CharacterizationPanel(QWidget):
                            measure_dark=self.dark_chk.isChecked(),
                            dark_averages=self.dark_avg_spin.value() if use_hdx else None,
                            simulation=self.mono.is_simulated,
-                           camera=camera)
+                           camera=camera, camera_frames=self.cam_frames_spin.value() if use_cam else None,
+                           sample=self.sample_edit.text().strip(), note=self.note_edit.text().strip())
         # Fresh operator check for every scan, before any folder, worker or motion exists.
         check = {"mode": "simulation", "confirmed": False} if params["simulation"] else self._confirm_position()
         if check is None:
@@ -870,7 +887,8 @@ class CharacterizationPanel(QWidget):
             if rows:
                 self._show_summary()
             self._set_running(False)
-            self.state_lbl.setText(f"Recovered {len(rows)} complete points; run {manifest['status']}")
+            self.state_lbl.setText(f"Recovered {len(rows)} complete points; run {manifest['status']}"
+                                   + (f"; sample: {manifest['sample']}" if manifest.get("sample") else ""))
             if problems:
                 QMessageBox.warning(self, "Recovery details", "\n".join(problems))
         except Exception as exc:

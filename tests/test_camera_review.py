@@ -392,6 +392,17 @@ class ReviewDialogTests(unittest.TestCase):
         self.assertEqual(picker.selected, data / "run_1")
         white = RunPicker(data, kind="white", camera_only=False)
         self.assertEqual([r["name"] for r in white.runs], ["run_2"])
+        # sample/note (manifest top level) appear in the picker and the review; older runs show none
+        manifest = data / "run_1" / "manifest.json"
+        manifest.write_text(manifest.read_text().replace('"status"', '"sample": "yaprak", "note": "n1", "status"', 1))
+        picker = RunPicker(data)
+        self.assertEqual(picker.COLUMNS[1], "Sample")
+        self.assertEqual({picker.table.item(i, 0).text(): picker.table.item(i, 1).text() for i in range(2)},
+                         {"run_1": "yaprak", "run_2": ""})
+        from gui.camera_review import CameraReview
+        dialog = CameraReview(data / "run_1")
+        self.assertIn("Sample: yaprak   Note: n1", dialog.info.text())
+        dialog.close()
 
     def test_review_without_dark_offers_separate_dark(self):
         import gui.characterization_panel as panel_module

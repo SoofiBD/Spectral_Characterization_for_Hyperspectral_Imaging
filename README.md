@@ -11,7 +11,9 @@ and ENVI cube export. Simulation works without connected instruments.
 
 ## Quick start
 
-Requires **Python 3.11–3.14** (seabreeze has no 3.15 wheel yet). From the repository directory:
+Requires **Python 3.11–3.14** (seabreeze has no 3.15 wheel yet). On macOS with only a newer
+Homebrew Python, install one first: `brew install python@3.14` (then `run.sh` picks `python3.14`).
+From the repository directory:
 
 ```bash
 python3 -m venv .venv
@@ -31,10 +33,12 @@ The application does not connect to devices automatically on launch.
 
 1. **Camera:** choose *Real camera* (or *Simulated camera*), the camera index, **Connect**, set
    exposure/gain/offset/binning/ROI, **Apply Settings** and **Start Live**. Contrast scaling is display
-   only. **Save Raw Frame** records the next RAW16 frame under `data/camera_frame_<time>/`.
+   only. **Save Raw Frame** records the next RAW16 frame under `data/camera_frame_<time>/`. **Cooler on**
+   sets the sensor's target temperature (never switched on automatically).
 2. **Monochromator:** select the serial port, connect and compare the reported position with the physical counter.
 3. **HSI Scan:** the camera channel is selected by default; it uses the Camera tab settings. Choose
-   start, stop and step (equal start and stop = one wavelength). Starting the scan stops the live view,
+   start, stop and step (equal start and stop = one wavelength), camera frames per point and an optional
+   sample name/note. Starting the scan stops the live view,
    waits for its last exposure and lends the same camera to the scan; after the scan the live view can be
    restarted. A real scan asks to confirm the physical position first; the dark step asks to block the light.
 4. **HDX (optional):** tick *HDX spectrometer (optional)* in the scan to add spectra, or use the HDX tab
