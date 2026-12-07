@@ -73,11 +73,6 @@ ASI_ERROR_CODE ASISetROIFormat(int,int w,int h,int b,ASI_IMG_TYPE t){
 ASI_ERROR_CODE ASIGetROIFormat(int,int* w,int* h,int* b,ASI_IMG_TYPE* t){if(closed)return ASI_ERROR_CAMERA_CLOSED;*w=width;*h=height;*b=binning;*t=format;return ASI_SUCCESS;}
 ASI_ERROR_CODE ASISetStartPos(int,int a,int b){x=a;y=b;return ASI_SUCCESS;}
 ASI_ERROR_CODE ASIGetStartPos(int,int* a,int* b){*a=x;*b=y;return ASI_SUCCESS;}
-ASI_ERROR_CODE ASIGetCameraMode(int,ASI_CAMERA_MODE* m){*m=ASI_MODE_NORMAL;return ASI_SUCCESS;}
-ASI_ERROR_CODE ASISetCameraMode(int,ASI_CAMERA_MODE){return ASI_SUCCESS;}
-ASI_ERROR_CODE ASIStartVideoCapture(int){return ASI_SUCCESS;}
-ASI_ERROR_CODE ASIStopVideoCapture(int){return ASI_SUCCESS;}
-ASI_ERROR_CODE ASIGetVideoData(int,unsigned char*,long,int){return ASI_ERROR_TIMEOUT;}
 ASI_ERROR_CODE ASIStartExposure(int,ASI_BOOL){
  if(std::getenv("FAKE_ASI_EXPOSE_ERROR"))return ASI_ERROR_GENERAL_ERROR;
  if(const char* n=std::getenv("FAKE_ASI_REMOVE_AFTER"))if(exposures>=std::atoi(n))removed=true;

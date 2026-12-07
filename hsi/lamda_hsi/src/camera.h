@@ -83,16 +83,6 @@ public:
   ASI_IMG_TYPE imageType() const { return getRoi().imageType; }
   std::size_t frameBytes() const;
 
-  // --- Camera mode ------------------------------------------------------
-  ASI_CAMERA_MODE getMode() const;
-  void setMode(ASI_CAMERA_MODE m);
-
-  // --- Video stream -----------------------------------------------------
-  void startVideoCapture();
-  void stopVideoCapture();
-  // Returns true if a frame was received before the timeout.
-  bool getVideoData(std::uint8_t* buffer, std::size_t bytes, int timeoutMs);
-
   // --- Snap (single long exposure) -------------------------------------
   void startExposure(bool isDark);
   void stopExposure();
@@ -117,7 +107,6 @@ private:
   int cameraId_;
   ASI_CAMERA_INFO info_;
   std::vector<ControlDescriptor> controls_;
-  bool videoCapturing_ = false;
 };
 
 class CameraManager {

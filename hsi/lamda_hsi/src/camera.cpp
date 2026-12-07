@@ -117,9 +117,6 @@ void Camera::readControls() {
 }
 
 Camera::~Camera() {
-  if (videoCapturing_) {
-    ASIStopVideoCapture(cameraId_);
-  }
   ASICloseCamera(cameraId_);
 }
 
@@ -161,36 +158,6 @@ void Camera::setStartPos(const StartPos& p) {
 std::size_t Camera::frameBytes() const {
   RoiFormat r = getRoi();
   return static_cast<std::size_t>(r.width) * r.height * bytesPerPixel(r.imageType);
-}
-
-ASI_CAMERA_MODE Camera::getMode() const {
-  ASI_CAMERA_MODE m = ASI_MODE_NORMAL;
-  asiCheck(ASIGetCameraMode(cameraId_, &m), "ASIGetCameraMode");
-  return m;
-}
-
-void Camera::setMode(ASI_CAMERA_MODE m) {
-  asiCheck(ASISetCameraMode(cameraId_, m), "ASISetCameraMode");
-}
-
-void Camera::startVideoCapture() {
-  if (videoCapturing_) return;
-  asiCheck(ASIStartVideoCapture(cameraId_), "ASIStartVideoCapture");
-  videoCapturing_ = true;
-}
-
-void Camera::stopVideoCapture() {
-  if (!videoCapturing_) return;
-  asiCheck(ASIStopVideoCapture(cameraId_), "ASIStopVideoCapture");
-  videoCapturing_ = false;
-}
-
-bool Camera::getVideoData(std::uint8_t* buffer, std::size_t bytes, int timeoutMs) {
-  ASI_ERROR_CODE rc = ASIGetVideoData(cameraId_, buffer,
-                                      static_cast<long>(bytes), timeoutMs);
-  if (rc == ASI_SUCCESS) return true;
-  if (rc == ASI_ERROR_TIMEOUT) return false;
-  throw AsiError("ASIGetVideoData", rc);
 }
 
 void Camera::startExposure(bool isDark) {

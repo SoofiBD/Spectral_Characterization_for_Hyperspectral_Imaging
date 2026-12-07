@@ -1,4 +1,4 @@
-"""HDX USB diagnostic. Run with the app closed:  .venv/bin/python tests/hdx_diag.py
+"""HDX USB diagnostic. Run with the app closed:  .venv/bin/python tools/hdx_diag.py
 
 1) cseabreeze backend (compiled, bundled in the seabreeze wheel)
 2) raw OBP 'get serial number' over pyusb with a long timeout, timing each reply

@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
@@ -68,7 +69,7 @@ std::string jsonEscape(const std::string& s) {
 
 std::string tempJson(const mc::Camera& cam) {
   auto t = cam.temperatureCelsius();
-  return t ? std::to_string(*t) : "null";
+  return t && std::isfinite(*t) ? std::to_string(*t) : "null";
 }
 
 // Minimal NPY v1.0 writer (little-endian uint16, C order), written to <path>.tmp then renamed
@@ -200,7 +201,8 @@ std::string cooler(mc::Camera& cam, std::istringstream& args) {
 std::string expose(mc::Camera& cam, const std::string& path) {
   const mc::RoiFormat r = cam.getRoi();
   if (r.imageType != ASI_IMG_RAW16) throw std::runtime_error("CONFIG first (RAW16 required)");
-  std::vector<std::uint8_t> buf(cam.frameBytes());
+  static std::vector<std::uint8_t> buf;  // reused: ~18 MB at full frame
+  buf.resize(cam.frameBytes());
   if (g_abort) throw std::runtime_error("aborted");
   cam.startExposure(false);
   for (;;) {
@@ -280,7 +282,6 @@ int main(int argc, char** argv) {
               std::to_string(d.CameraID) + ", USB3 host " + (d.IsUSB3Host == ASI_TRUE ? "yes" : "no") + "]";
     }
     cam = mgr->open(index);
-    cam->stopVideoCapture();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "asi_camd: startup failed: %s%s\n", e.what(), where.c_str());
     std::fflush(stderr);
