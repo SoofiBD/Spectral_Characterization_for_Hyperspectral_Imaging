@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFormL
                                QMessageBox, QProgressBar, QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from acquisition.coordinator import preposition_target, scan_plan
+from acquisition.coordinator import scan_summary, validate_params
 from analysis.cube_export import export_envi
 from analysis.roi_analysis import load_camera_run
 from analysis.white_export import export_white_spectra
@@ -298,11 +298,10 @@ class CharacterizationPanel(QWidget):
         self._update_folder()
 
     def scan_summary(self) -> tuple[int, int, float]:
-        """Positions, HDX sample exposures (0 without HDX) and first-move target (mirrors ScanCoordinator)."""
-        step = self.step_spin.value()
-        plan = scan_plan(self.start_spin.value(), self.stop_spin.value(), step, self.bwd_chk.isChecked())
-        hdx = len(plan) * self.avg_spin.value() if self.hdx_box.isChecked() else 0
-        return len(plan), hdx, preposition_target(plan[0][1], step)
+        """Positions, HDX sample exposures (0 without HDX) and first-move target (from the coordinator)."""
+        return scan_summary(dict(start=self.start_spin.value(), stop=self.stop_spin.value(), step=self.step_spin.value(),
+                                 backward=self.bwd_chk.isChecked(), hdx=self.hdx_box.isChecked(),
+                                 averages=self.avg_spin.value()))
 
     def _update_plan(self, *_):
         self.cam_view.setVisible(self.cam_box.isChecked())
@@ -409,9 +408,6 @@ class CharacterizationPanel(QWidget):
             return
         commit_spinboxes(self)  # use typed values even if Enter was not pressed
         use_cam, use_hdx = self.cam_box.isChecked(), self.hdx_box.isChecked()
-        if not use_cam and not use_hdx:
-            QMessageBox.warning(self, "No channel", "Select the camera and/or the optional HDX spectrometer.")
-            return
         if use_cam and self.camera_panel is None:
             QMessageBox.warning(self, "Camera unavailable", "The Camera tab is required for camera scans.")
             return
@@ -422,18 +418,7 @@ class CharacterizationPanel(QWidget):
             QMessageBox.warning(self, "Not ready", "Connect the " + " and the ".join(missing) + " first. "
                                 "A motorized scan needs the monochromator; the HDX only when it is selected.")
             return
-        if self.stop_spin.value() < self.start_spin.value():
-            QMessageBox.warning(self, "Invalid range", "Stop wavelength must be greater than or equal to start (equal = one wavelength).")
-            return
         camera = self.camera_panel.scan_settings() if use_cam else None
-        modes = {self.mono.is_simulated, bool(self.simulation_enabled())}
-        if use_hdx:
-            modes.add(self.hdx.is_simulated)
-        if camera is not None:
-            modes.add(camera["simulate"])
-        if len(modes) != 1:
-            QMessageBox.warning(self, "Device mode mismatch", "Reconnect all devices in the selected simulation/hardware mode.")
-            return
         params = dict(kind="white" if self.white_chk.isChecked() else "sample", start=self.start_spin.value(), stop=self.stop_spin.value(),
                            step=self.step_spin.value(), hdx=use_hdx,
                            averages=self.avg_spin.value() if use_hdx else None,
@@ -446,6 +431,16 @@ class CharacterizationPanel(QWidget):
                            simulation=self.mono.is_simulated,
                            camera=camera, camera_frames=self.cam_frames_spin.value() if use_cam else None,
                            sample=self.sample_edit.text().strip(), note=self.note_edit.text().strip())
+        modes = {self.mono.is_simulated, bool(self.simulation_enabled())}
+        if use_hdx:
+            modes.add(self.hdx.is_simulated)
+        if camera is not None:
+            modes.add(camera["simulate"])
+        try:
+            validate_params(params, [c for c, used in (("camera", use_cam), ("hdx", use_hdx)) if used], modes)
+        except ValueError as exc:
+            QMessageBox.warning(self, getattr(exc, "title", "Invalid scan settings"), str(exc))
+            return
         # Fresh operator check for every scan, before any folder, worker or motion exists.
         check = {"mode": "simulation", "confirmed": False} if params["simulation"] else self._confirm_position()
         if check is None:

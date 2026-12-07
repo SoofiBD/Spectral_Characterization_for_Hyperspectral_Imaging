@@ -15,7 +15,7 @@ sys.path.insert(0, str(BASE))
 
 import numpy as np
 
-from acquisition.coordinator import ScanCoordinator, State
+from acquisition.coordinator import ScanCoordinator, State, validate_params
 from acquisition.session import load_verified
 from analysis.cube_export import export_envi, read_envi_header
 from devices.asi_camera import ASICameraClient, CameraError
@@ -270,7 +270,7 @@ def test_nonfinite_position_and_mixed_modes_rejected():
         coord.run()
         raise AssertionError('mixed devices accepted')
     except ValueError as exc:
-        assert 'Mixed' in str(exc)
+        assert 'simulation/hardware mode' in str(exc)
     finally:
         cam.close()
     assert coord.session is None
@@ -565,12 +565,12 @@ def test_camera_only_real_mode_dark_prompts():
         ScanCoordinator(mono, None, camera_params(stop=500), tmp / "s", FakeRealCamera()).run()
         raise AssertionError("mixed modes accepted")
     except ValueError as exc:
-        assert "Mixed" in str(exc) and not (tmp / "s").exists()
+        assert "simulation/hardware mode" in str(exc) and not (tmp / "s").exists()
     try:
         ScanCoordinator(mono, None, camera_params(stop=500), tmp / "s2", None).run()
         raise AssertionError("scan without channels accepted")
     except ValueError as exc:
-        assert "channel" in str(exc)
+        assert "Select the camera" in str(exc)
     print("camera-only real-mode dark prompts and channel checks OK")
 
 
@@ -839,6 +839,25 @@ def test_verified_cache_and_recorded_frame_mean():
     legacy = {**pt, "camera": {k: v for k, v in rec.items() if k != "mean_counts"}}
     assert camera_row(root, legacy)["camera_mean_counts"] == actual  # older runs: read the frame
     print("verification cache and recorded frame mean OK")
+
+
+def test_validate_params_single_source():
+    """GUI, worker and coordinator share these checks; titles are the GUI warning titles."""
+    validate_params(params(), ["camera", "hdx"], {True})
+    for p, channels, modes, title, text in (
+            (params(), [], {True}, "No channel", "Select the camera"),
+            (params(stop=490), ["hdx"], {True}, "Invalid range", "greater than or equal"),
+            (params(), ["camera", "hdx"], {True, False}, "Device mode mismatch", "simulation/hardware mode"),
+            (camera_params(camera_frames=21), ["camera"], {True}, "Invalid camera frames", "1-20"),
+            (camera_params(camera_frames=1.5), ["camera"], {True}, "Invalid camera frames", "1-20"),
+            (params(kind="white", measure_dark=False), ["hdx"], {True}, "Dark required", "fresh dark")):
+        try:
+            validate_params(p, channels, modes)
+            raise AssertionError(f"accepted: {title}")
+        except ValueError as exc:
+            assert exc.title == title and text in str(exc), (title, exc)
+    validate_params(params(camera_frames=99), ["hdx"], {False})  # frames ignored without camera
+    print("validate_params single source OK")
 
 
 if __name__ == "__main__":

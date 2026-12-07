@@ -102,10 +102,34 @@ def main():
         assert stale._confirm_position() is None and "POS" in warnings[-1] and len(prompts) == 3
         ctrl.disconnect()
 
+        # Start shows exactly the coordinator's validate_params message; nothing is created.
+        from acquisition.coordinator import validate_params
+        before = len(FakeWorker.created)
+        for panel_dir, mono_sim, setup, p, channels, modes in (
+                ("mixed", True, lambda c: None, dict(start=400, stop=400, step=10, backward=False),
+                 ["hdx"], {True, False}),
+                ("white", True, lambda c: (c.white_chk.setChecked(True), c.dark_chk.setChecked(False)),
+                 dict(start=400, stop=400, step=10, backward=False, settle_s=0, averages=1, dark_averages=1,
+                      kind="white", measure_dark=False), ["hdx"], {True})):
+            bad = panel_module.CharacterizationPanel(Fake(mono_sim, port="SIM", position_nm=None),
+                                                     Fake(True, device_info={}), data / panel_dir, data,
+                                                     lambda: panel_dir != "mixed")
+            bad.cam_box.setChecked(False)
+            bad.hdx_box.setChecked(True)
+            setup(bad)
+            bad.start()
+            try:
+                validate_params(p, channels, modes)
+                raise AssertionError("validate_params accepted " + panel_dir)
+            except ValueError as exc:
+                assert warnings.pop() == str(exc), panel_dir
+            assert len(FakeWorker.created) == before and not (data / panel_dir).exists()
+
         # The worker restores the operator's subtract setting even when the scan fails.
         hdx_state, mono_state = Fake(False, device_info={}, subtract_dark=False), Fake(False, port="FAKE")
         worker = real_worker(mono_state, hdx_state, {"start": 500, "stop": 500, "step": 10, "backward": False,
-                                                     "measure_dark": True}, data / "w")
+                                                     "measure_dark": True, "settle_s": 0, "averages": 1,
+                                                     "dark_averages": 1}, data / "w")
         failures = []
         worker.failed.connect(failures.append)
         worker.run()  # fails at the coordinator's first device access (lock), after subtract was forced on

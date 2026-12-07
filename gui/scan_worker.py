@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
-from acquisition.coordinator import ScanCoordinator, scan_plan
+from acquisition.coordinator import ScanCoordinator, scan_plan, validate_params
 from analysis.session_analysis import analyze_raw, camera_row
 from devices.asi_camera import ASICameraClient
 from devices.monochromator import MonochromatorController
@@ -29,17 +29,18 @@ class CharacterizationWorker(QThread):
         self.run_dir = run_dir
         self.camera_factory = camera_factory
         self.camera_handover = camera_handover  # Camera tab client, lent after its preview has stopped
-        self.coordinator: ScanCoordinator | None = None
-        self._abort = False
+        # Built now (no I/O) so abort always has one owner; the camera is attached in run()
+        self.coordinator = ScanCoordinator(
+            mono, hdx, params, run_dir, None, prompt=self._prompt,
+            on_state=lambda state, detail: self.status.emit(f"{state.value}: {detail}" if detail else state.value),
+            on_point=self._on_point)
         self._answer = threading.Event()
         self._answer_ok = False
 
     def abort(self):
-        self._abort = True
+        self.coordinator.abort()
         self._answer_ok = False
         self._answer.set()
-        if self.coordinator is not None:
-            self.coordinator.abort()
 
     def answer(self, ok: bool):
         self._answer_ok = ok
@@ -48,11 +49,11 @@ class CharacterizationWorker(QThread):
     def _prompt(self, text: str) -> bool:
         """Block the worker until the operator confirms a manual step."""
         self._answer.clear()
-        if self._abort:
+        if self.coordinator.aborted:
             return False
         self.ask_user.emit(text)
         self._answer.wait()
-        return self._answer_ok and not self._abort
+        return self._answer_ok and not self.coordinator.aborted
 
     def _on_point(self, point: dict, wl: np.ndarray, raw_scans: list):
         """Analysis of one completed (already saved) point; raw data is never changed here."""
@@ -82,27 +83,21 @@ class CharacterizationWorker(QThread):
                 modes.add(hdx.is_simulated)
             if p.get("camera"):
                 modes.add(p["camera"]["simulate"])
-            if len(modes) != 1:
-                raise ValueError("Mixed real/simulated devices are not allowed; reconnect devices in one mode")
+            # before a camera process is opened; the coordinator checks the opened camera again
+            validate_params(p, [c for c, used in (("camera", p.get("camera")), ("hdx", hdx)) if used], modes)
             if p.get("camera"):
                 if self.camera_handover is not None:  # waits until the live preview exposure has ended
-                    camera = self.camera_handover.acquire(lambda: self._abort)
-                if self._abort:
+                    camera = self.camera_handover.acquire(lambda: self.coordinator.aborted)
+                if self.coordinator.aborted:
                     return
                 if camera is None:  # Camera tab not connected: this scan owns its own camera process
                     camera = self.camera_factory(simulate=p["camera"]["simulate"], log_path=self.run_dir / "camera.log",
                                                  index=p["camera"].get("index", 0))
                     own_camera = True
-                elif camera.simulated != p["camera"]["simulate"]:
-                    raise ValueError("Connected camera mode does not match the scan mode")
             if hdx is not None:
                 hdx.subtract_dark = True
-            self.coordinator = ScanCoordinator(
-                self.mono, self.hdx, p, self.run_dir, camera, prompt=self._prompt,
-                on_state=lambda state, detail: self.status.emit(
-                    f"{state.value}: {detail}" if detail else state.value),
-                on_point=self._on_point)
-            if self._abort:  # aborted while the camera process was starting
+            self.coordinator.camera = camera
+            if self.coordinator.aborted:  # aborted while the camera process was starting
                 return
             self.coordinator.run()
         except Exception as exc:

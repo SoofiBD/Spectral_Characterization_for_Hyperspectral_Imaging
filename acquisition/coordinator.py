@@ -66,6 +66,46 @@ def scan_plan(start: float, stop: float, step: float, backward: bool) -> list[tu
     return plan
 
 
+class ScanParamError(ValueError):
+    """Invalid scan parameters; `title` is the GUI warning title."""
+
+    def __init__(self, title: str, text: str):
+        super().__init__(text)
+        self.title = title
+
+
+def validate_params(p: dict, channels: list[str], modes: set[bool]) -> None:
+    """The one check of scan parameters, run by the GUI before Start, by the worker before it opens
+    a camera and by the coordinator before a session exists. channels: "camera"/"hdx" in use;
+    modes: is_simulated of every device in use (plus the GUI's selected mode)."""
+    if not channels:
+        raise ScanParamError("No channel", "Select the camera and/or the optional HDX spectrometer.")
+    if p["stop"] < p["start"]:
+        raise ScanParamError("Invalid range",
+                             "Stop wavelength must be greater than or equal to start (equal = one wavelength).")
+    if len(modes) != 1:
+        raise ScanParamError("Device mode mismatch", "Reconnect all devices in the selected simulation/hardware mode.")
+    scan_plan(p["start"], p["stop"], p["step"], p["backward"])
+    if not math.isfinite(p["settle_s"]) or p["settle_s"] < 0:
+        raise ValueError("Invalid settling time")
+    if "hdx" in channels and any(not isinstance(p[k], int) or p[k] < 1 for k in ("averages", "dark_averages")):
+        raise ValueError("Exposure counts must be positive")
+    for key, default in (("position_tolerance_nm", POSITION_TOLERANCE_NM), ("move_timeout_s", MOVE_TIMEOUT_S)):
+        if not math.isfinite(p.get(key, default)) or p.get(key, default) < 0:
+            raise ValueError(f"Invalid {key}")
+    frames = p.get("camera_frames") or 1  # None: camera not used
+    if "camera" in channels and (not isinstance(frames, int) or not 1 <= frames <= 20):
+        raise ScanParamError("Invalid camera frames", "Camera frames per point must be 1-20")
+    if p.get("kind") == "white" and not p["measure_dark"]:
+        raise ScanParamError("Dark required", "A white-reference run requires a fresh dark measurement")
+
+
+def scan_summary(p: dict) -> tuple[int, int, float]:
+    """Positions, HDX sample exposures (0 without HDX) and the first-move target of a scan."""
+    plan = scan_plan(p["start"], p["stop"], p["step"], p["backward"])
+    return len(plan), len(plan) * p["averages"] if p["hdx"] else 0, preposition_target(plan[0][1], p["step"])
+
+
 class ScanCoordinator:
     def __init__(self, mono: MonochromatorController, hdx: Spectrometer | None, params: dict,
                  session_dir: Path, camera: Camera | None = None,
@@ -96,6 +136,10 @@ class ScanCoordinator:
         if exposing:
             self.camera.abort()
 
+    @property
+    def aborted(self) -> bool:
+        return self._abort
+
     def _set(self, state: State, detail: str = ""):
         self.state = state
         self.on_state(state, detail)
@@ -118,29 +162,12 @@ class ScanCoordinator:
 
     def _run_owned(self) -> Session:
         """Run the scan. Returns the session; raises on failure (manifest says "failed")."""
-        if not self.channels:
-            raise ValueError("Select at least one acquisition channel (camera or HDX)")
         modes = {self.mono.is_simulated}
         if self.hdx is not None:
             modes.add(self.hdx.is_simulated)
         if self.camera is not None:
             modes.add(self.camera.simulated)
-        if len(modes) != 1:
-            raise ValueError("Mixed real/simulated devices are not allowed")
-        scan_plan(self.p["start"], self.p["stop"], self.p["step"], self.p["backward"])
-        if not math.isfinite(self.p["settle_s"]) or self.p["settle_s"] < 0:
-            raise ValueError("Invalid settling time")
-        if self.hdx is not None and any(not isinstance(self.p[k], int) or self.p[k] < 1
-                                        for k in ("averages", "dark_averages")):
-            raise ValueError("Exposure counts must be positive")
-        for key, default in (("position_tolerance_nm", POSITION_TOLERANCE_NM), ("move_timeout_s", MOVE_TIMEOUT_S)):
-            if not math.isfinite(self.p.get(key, default)) or self.p.get(key, default) < 0:
-                raise ValueError(f"Invalid {key}")
-        if self.camera is not None and (not isinstance(self.p.get("camera_frames", 1), int)
-                                        or not 1 <= self.p.get("camera_frames", 1) <= 20):
-            raise ValueError("Camera frames per point must be 1-20")
-        if self.p.get("kind") == "white" and not self.p["measure_dark"]:
-            raise ValueError("A white-reference run requires a fresh dark measurement")
+        validate_params(self.p, self.channels, modes)
         self._set(State.PREPARING)
         try:
             self.session = Session(self.session_dir, self._session_info())
