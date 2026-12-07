@@ -85,6 +85,9 @@ def main():
         assert cam.usb_lbl.text() == "USB3 camera, USB3 host" and cam.usb_lbl.property("state") == ""
         preview = cam.preview_dir
         assert preview.name.startswith(PREVIEW_PREFIX)
+        # A restored (persisted) cooler form sends nothing and is replaced by the camera's state.
+        cam.cooler_chk.setChecked(True)
+        cam.target_spin.setValue(12)
         cam.live_btn.setChecked(True)
         most_files = [0]
 
@@ -109,14 +112,31 @@ def main():
         cam._show_applied(cam.client.settings)
         assert cam.applied_lbl.property("state") == ""
         # Cooler: off by default, set during live view through the live thread, recorded in the settings
-        assert cam.cooler_chk.isEnabled() and not cam.cooler_chk.isChecked()
+        assert cam.cooler_chk.isEnabled() and not cam.cooler_chk.isChecked() and cam.target_spin.value() == 0
         assert cam.client.settings["controls"]["cooler_on"]["value"] == 0
         cam.target_spin.setValue(-5)
         cam.cooler_chk.setChecked(True)
         wait(app, lambda: "cooler ON → -5 °C" in cam.controls_lbl.text(), what="cooler on")
         assert cam.client.settings["controls"]["cooler_on"]["value"] == 1
+        # A stale unticked box is ticked again by the next camera reply (camera cools, box must say so).
+        cam.cooler_chk.blockSignals(True)
+        cam.cooler_chk.setChecked(False)
+        cam.cooler_chk.blockSignals(False)
+        cam._show_applied(cam.client.settings)
+        assert cam.cooler_chk.isChecked() and cam.target_spin.value() == -5
+        # Target steps (mouse wheel/arrows) send nothing; one COOLER command once the edit is finished.
+        sent, request = [], cam._live.request_cooler
+        cam._live.request_cooler = lambda *a: (sent.append(a), request(*a))
+        cam.target_spin.setValue(-6)
+        cam.target_spin.setValue(-7)
+        assert sent == []
+        cam.target_spin.editingFinished.emit()
+        assert sent == [(True, -7)]
+        wait(app, lambda: "cooler ON → -7 °C" in cam.controls_lbl.text(), what="cooler target")
+        assert cam._cooler_note() == "; cooler left ON at -7 °C"  # logged on disconnect/exit, never switched off
         cam.cooler_chk.setChecked(False)
         wait(app, lambda: "cooler off" in cam.controls_lbl.text(), what="cooler off")
+        assert cam._cooler_note() == ""
         displayed = cam.image.image.copy()
         cam.auto_chk.setChecked(False)  # contrast is display-only
         # Manual levels: the histogram region sets display levels; they persist over new live frames.
@@ -207,6 +227,23 @@ def main():
         assert "Camera frames: 1" in cp.summary_lbl.text()
         hdr = cp.export_cube()
         assert hdr and "bands = 1" in hdr.read_text()
+        # Review ROI drops: debounced, analysed off the GUI thread; a stale result never wins.
+        from PySide6.QtCore import QThreadPool
+        from gui.camera_review import CameraReview
+        review = CameraReview(run)
+        first = review.rows
+        review.rois[0].setPos((10, 10), finish=True)
+        review.rois[0].setPos((20, 20), finish=True)
+        assert review.rows is first  # nothing analysed yet
+        wait(app, lambda: review.rows is not first, what="debounced ROI analysis")
+        assert review.boxes()[0][:2] == (20, 20) and len(review.rows) == 1
+        review._analyze_async()
+        review.update_curves()  # newer request while the background one runs
+        newest = review.rows
+        QThreadPool.globalInstance().waitForDone()
+        app.processEvents()
+        assert review.rows is newest
+        review.close()
 
         cam.exp_spin.setValue(5)
         cp.start_spin.setValue(500)

@@ -10,12 +10,13 @@ from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.exporters
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
                                QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 from analysis import roi_analysis as ra
+from gui.workers import run_task
 
 COLORS = {"a": "#24b4ff", "b": "#ffb547", "ratio": "#d983d9", "flag": "#ff4d4d"}
 
@@ -177,6 +178,14 @@ class CameraReview(QDialog):
         self.image.setAutoDownsample(True)  # drawing only; the image holds every pixel
         self.image_plot.addItem(self.image)
         dh, dw = self.run.shape
+        # Display copy of the dark, converted once: float32 (a float64 mean dark would make a 72 MB
+        # temporary per frame shown); broadcast_to also accepts a scalar "no dark".
+        self.dark = np.broadcast_to(np.asarray(self.run.dark, dtype=np.float32), self.run.shape)
+        # A dropped ROI is analysed in the background after a short pause; _request drops stale results.
+        self._request = 0
+        self._roi_timer = QTimer(self, singleShot=True, interval=150)
+        self._roi_timer.timeout.connect(self._analyze_async)
+        self.finished.connect(self._cancel_analysis)
         self.rois = []
         for name, x in (("a", dw * .3), ("b", dw * .6)):
             roi = pg.RectROI((x, dh * .4), (dw * .1, dh * .1),
@@ -184,7 +193,7 @@ class CameraReview(QDialog):
                              maxBounds=QRectF(0, 0, dw, dh))
             self.image_plot.addItem(roi)
             pg.TextItem(name.upper(), color=COLORS[name], anchor=(0, 1)).setParentItem(roi)
-            roi.sigRegionChangeFinished.connect(self.update_curves)
+            roi.sigRegionChangeFinished.connect(self._roi_timer_start)
             self.rois.append(roi)
         layout.addWidget(self.image_plot, 3)
         self.image_plot.scene().sigMouseMoved.connect(self._mouse_moved)
@@ -212,7 +221,7 @@ class CameraReview(QDialog):
         save_btn.clicked.connect(self.save)
         self.pixel_btn.clicked.connect(self.export_pixel_dialog)
         # One common display scale for all frames (display only; sampled every 32 px).
-        top = [np.percentile(np.asarray(f[::32, ::32], dtype=np.float32) - self.run.dark[::32, ::32], 99.5)
+        top = [np.percentile(np.asarray(f[::32, ::32], dtype=np.float32) - self.dark[::32, ::32], 99.5)
                for f in self.run.frames]
         self.levels = (0.0, max(1.0, float(max(top))))
         self.rows: list[dict] = []
@@ -223,7 +232,7 @@ class CameraReview(QDialog):
         if not 0 <= index < len(self.run.frames):
             return
         frame = np.asarray(self.run.frames[index], dtype=np.float32)
-        self.image.setImage(frame - self.run.dark, autoLevels=False, levels=self.levels)
+        self.image.setImage(frame - self.dark, autoLevels=False, levels=self.levels)
         p = self.run.points[index]
         cam = p["camera"]
         reported = p.get("reported_nm")
@@ -265,7 +274,7 @@ class CameraReview(QDialog):
             return None
         x, y = pixel
         # float: with repeat frames raw (and dark) are means of the repeats
-        raw, dark = float(self.run.frames[index][y, x]), float(self.run.dark[y, x])
+        raw, dark = float(self.run.frames[index][y, x]), float(self.dark[y, x])
         saturated = self.run.max_intensity is not None and raw >= self.run.max_intensity
         text = (f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}: "
                 f"raw {raw:g}, dark {dark:g}, signal {raw - dark:g}" + ("  SATURATED" if saturated else ""))
@@ -295,15 +304,43 @@ class CameraReview(QDialog):
     def white_mode(self) -> bool:
         return self.mode.currentData() == "white"
 
+    def _roi_timer_start(self, *_):
+        self._roi_timer.start()  # restarts: only the last drop of a quick series is analysed
+
+    def _cancel_analysis(self, *_):
+        self._roi_timer.stop()
+        self._request += 1
+
+    def _analyze_async(self):
+        """ROI drop: read the frames in a worker thread; a newer request makes this result stale."""
+        self._request += 1
+        request = self._request
+        try:
+            boxes = self.boxes()
+        except ValueError as exc:
+            self._show_rows(None, str(exc))
+            return
+        self.warning.setText("Analysing ROIs…")
+        run_task(ra.analyze, self.run, boxes, self.white,
+                 on_result=lambda rows: request == self._request and self._show_rows(rows),
+                 on_error=lambda msg: request == self._request and self._show_rows(None, msg))
+
     def update_curves(self):
+        """Analyse now (frame/mode/pixel changes, loaded presets); cancels a pending ROI analysis."""
+        self._cancel_analysis()
+        try:
+            self._show_rows(ra.analyze(self.run, self.boxes(), self.white))
+        except ValueError as exc:
+            self._show_rows(None, str(exc))
+
+    def _show_rows(self, rows: list[dict] | None, error: str = ""):
         self.signal_plot.clear()
         self.ratio_plot.clear()
-        try:
-            self.rows = ra.analyze(self.run, self.boxes(), self.white)
-        except ValueError as exc:
+        if rows is None:
             self.rows = []
-            self.warning.setText(str(exc))
+            self.warning.setText(error)
             return
+        self.rows = rows
         white = self.white_mode
         a, b = ("a_reflectance", "b_reflectance") if white else ("a_mean", "b_mean")
         r = "reflectance_ratio_a_b" if white else "ratio_a_b"
