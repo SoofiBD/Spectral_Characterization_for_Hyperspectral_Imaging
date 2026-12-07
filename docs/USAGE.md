@@ -96,8 +96,9 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    where the camera offers them. The application changes none of these except the cooler; high-speed mode
    or a flip is highlighted because it changes the ADC depth or the frame geometry. **Cooler on** and the
    target °C (enabled once the camera reports a cooler, i.e. after Apply Settings or Start Live) set
-   `ASI_COOLER_ON`/`ASI_TARGET_TEMP`; the cooler is never switched on automatically, is not switched off
-   on disconnect, and its state is recorded in each manifest's `controls`. If the applied exposure, gain,
+   `ASI_COOLER_ON`/`ASI_TARGET_TEMP`; the cooler is never switched on automatically, is deliberately left
+   on at disconnect (the event log then says so with the target), the target is sent when editing
+   finishes, and its state is recorded in each manifest's `controls`. If the applied exposure, gain,
    offset or bin differs from the form, the *Applied* line is highlighted and names the fields. After a
    lost camera (USB disappeared, handle lost) or an ASI error 16 on Connect, the tab asks to unplug and
    replug the camera (direct USB3 port, no USB2 hub), wait about 10 s and connect again.
@@ -193,8 +194,9 @@ Per point: `GOTO` → `OK:DONE:<pos>` within the move timeout → reported posit
 hashed → `manifest.json` updated. `manifest.channels` lists the channels used (`camera`, `hdx`); the
 spectrometer appears under `devices` only when it was used. The monochromator (and HDX) locks are held
 throughout the scan; pending manual/live work blocks startup. States: Preparing → Moving → Settling → Acquiring → Saving → Complete,
-or Stopping → Aborted / Failed. Abort cancels a running camera exposure; points already recorded
-are kept.
+or Stopping → Aborted / Failed. Abort cancels a running camera exposure (the camera process is ended only then; an abort during a
+move, settle or HDX exposure leaves it running); any error after Abort is recorded as Aborted with the
+error kept in `error`. Points already recorded are kept.
 
 `manifest.json` (`format_version` 3; version 2 remains readable) is rewritten atomically after each exposure and point update. It holds `status`
 (`running` while a scan is in progress; a `running` manifest that is left behind means the run was
@@ -203,8 +205,11 @@ applied camera settings (exposure, gain, offset, bin, ROI, format, temperature),
 (`hdx_dark`, `camera_dark` with their settings) and one entry per point (target/reported
 wavelength, UTC times, file names, sizes, SHA-256). With several camera frames per point, `points[i].camera`
 and `references.camera_dark` hold the first frame's record plus a `frames` list of every repeat; with one
-frame the shape is unchanged. `acquisition.session.load_verified(dir)`
-re-checks every file and returns only the points that verify. Nothing resumes automatically.
+frame the shape is unchanged. A frame record carries its own `settings` only when they differ from
+`camera_settings` (readers fall back to it); the manifest is written compactly (no indentation).
+`acquisition.session.load_verified(dir)` re-checks every file (full SHA-256) and returns only the points
+that verify; the result is reused within the process while no entry of the run folder changed, and
+archiving always re-hashes. Nothing resumes automatically.
 Optional white-reference runs can be acquired separately and selected for camera ENVI correction or separate white-normalized spectrometer exports. See [validation and calibration](VALIDATION.md).
 
 ## Camera process (asi_camd)
@@ -265,16 +270,21 @@ devices/ocean_hdx.py          OceanHDXController (seabreeze) + simulated HDX
 gui/main_window.py            main window, toolbar, event log, theme
 gui/guide.py                  Guide page, header wavelength ruler, control tooltips
 gui/monochromator_panel.py    serial control UI
-gui/camera_panel.py           camera UI: connect, live RAW16 view, settings, raw frame recording
+gui/camera_panel.py           camera UI: connect, live RAW16 view, settings, cooler, raw frame recording
+gui/camera_live.py            live-preview thread (frame statistics off the GUI thread) + camera handover
 gui/hdx_panel.py              optional HDX spectrometer UI + live plot
 acquisition/camera_measurement.py RAW16 frame checks + stationary camera frame recording
 acquisition/hdx_measurement.py stationary raw/dark recording
-gui/characterization_panel.py automated scan worker, result plots, export
+gui/characterization_panel.py HSI Scan tab: parameters, results table, loading and exports
+gui/scan_worker.py            scan worker thread around the coordinator
+gui/scan_plots.py             scan result plots and plot export
 gui/workers.py                thread-pool / QThread helpers
 analysis/spectral_analysis.py line analysis + statistics
 analysis/report_generator.py  ReportLab PDF
 analysis/cube_export.py       ENVI cube from verified RAW16 frames
 analysis/roi_analysis.py      two-region camera analysis, presets, run list (Qt-free)
+analysis/references.py        dark/white matching rules (settings, temperature, exposure, shape) shared by ROI, ENVI and HDX white
+tools/hdx_diag.py             stand-alone HDX USB diagnostic (run with the app closed)
 gui/camera_review.py          run picker + read-only camera ROI review dialog
 acquisition/coordinator.py    scan state machine (single monochromator owner)
 acquisition/session.py        session folder, manifest, checksum verification
