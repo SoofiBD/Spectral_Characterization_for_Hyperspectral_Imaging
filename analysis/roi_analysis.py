@@ -17,6 +17,7 @@ import csv
 import json
 import math
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,7 +25,7 @@ import numpy as np
 
 from acquisition.archive import load_raw
 from acquisition.session import MANIFEST, camera_frames, file_record, load_verified, utc_now
-from analysis.cube_export import _settings, _temperature, session_dark
+from analysis.references import check_camera_frame, check_temperature, check_white_pair, session_dark
 
 ROI_VERSION = "1"
 MIN_SNR = 3.0          # a denominator below MIN_SNR standard errors gives no ratio
@@ -89,7 +90,6 @@ def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root:
     points = [p for p in verified if "camera" in p]
     if not points:
         raise ValueError("No verified camera frames in this run; check the manifest and recovery warnings")
-    session = _settings(manifest["camera_settings"])
     dark, ref, source = session_dark(root, manifest, dark_root)  # same rules as the ENVI export
     frames = []
     for point in points:
@@ -98,22 +98,15 @@ def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root:
             raise ValueError(f"{label} was recorded before the camera dark")
         repeats = []
         for cam in camera_frames(point["camera"]):
-            if _settings(cam.get("settings", manifest["camera_settings"])) != session:
-                raise ValueError(f"{label}: settings do not match the session")
             frame = load_raw(root, cam["file"], lazy=True)  # memory-mapped or tile-wise from the archive
             if frame.dtype != np.uint16 or frame.ndim != 2 or (frames and frame.shape != frames[0].shape) \
                     or (repeats and frame.shape != repeats[0].shape):
                 raise ValueError(f"{label}: frame must be 2D RAW16 with the run's shape")
-            if dark is not None:
-                if cam["exposure_us"] != ref["exposure_us"]:
-                    raise ValueError(f"{label}: exposure does not match the dark")
-                _temperature(ref.get("temperature_c"), cam.get("temperature_c"), temperature_tolerance_c)
-                if frame.shape != dark.shape:
-                    raise ValueError(f"{label}: shape/dtype does not match the dark")
+            check_camera_frame(cam, manifest, frame.shape, dark, ref, temperature_tolerance_c, label)
             repeats.append(frame)
         frames.append(repeats[0] if len(repeats) == 1 else FrameMean(repeats))
-    if dark is None:  # no dark: subtract zero, signals are raw counts
-        dark = np.zeros(frames[0].shape, dtype=np.uint16)
+    if dark is None:  # no dark: subtract zero, signals are raw counts (read-only view, no frame-sized buffer)
+        dark = np.broadcast_to(np.uint16(0), frames[0].shape)
     maximum = manifest.get("devices", {}).get("camera", {}).get("max_intensity")
     if maximum is not None and (not np.isfinite(maximum) or not 0 < maximum <= 65535):
         maximum = None
@@ -213,8 +206,8 @@ def analyze(run: CameraRun, boxes, white: CameraRun | None = None) -> list[dict]
             if match is None:
                 raise ValueError(f"White reference has no {point['direction']} frame at {point['target_nm']:g} nm")
             wpoint, wframe = match
-            _temperature(wpoint["camera"].get("temperature_c"), point["camera"].get("temperature_c"),
-                         run.temperature_tolerance_c)
+            check_temperature(wpoint["camera"].get("temperature_c"), point["camera"].get("temperature_c"),
+                              run.temperature_tolerance_c)
             values = {}
             for name, box, stats in (("a", a_box, sa), ("b", b_box, sb)):
                 ws = region_stats(wframe, white.dark, box, white.max_intensity)
@@ -319,18 +312,12 @@ def summary(rows: list[dict], pairs: list[dict], key: str = "ratio_a_b") -> dict
 
 
 def check_white(run: CameraRun, white: CameraRun):
-    """Same rules as the ENVI export: complete verified white run, same camera, same settings."""
+    """White rules of analysis.references (as the ENVI export) plus darks and frame shape."""
     if white.root == run.root:
         raise ValueError("The white reference must be a different run")
     if not run.has_dark or not white.has_dark:
         raise ValueError("White correction needs a camera dark for both the sample and the white run")
-    if white.problems or white.manifest["status"] != "complete" or white.kind != "white":
-        raise ValueError("White reference must be a complete, verified white-reference run")
-    if _settings(white.manifest["camera_settings"]) != _settings(run.manifest["camera_settings"]):
-        raise ValueError("White reference camera settings do not match the sample")
-    for key in ("serial", "model", "simulated"):
-        if white.manifest["devices"]["camera"].get(key) != run.manifest["devices"]["camera"].get(key):
-            raise ValueError("White reference camera identity does not match the sample")
+    check_white_pair(run.manifest, white.manifest, white.problems)
     if white.shape != run.shape:
         raise ValueError("White reference frame shape does not match the sample")
 
@@ -400,20 +387,14 @@ def export(run: CameraRun, boxes, out_dir: Path, white: CameraRun | None = None,
             "white": _provenance(white) if white else None,
             "temperature_tolerance_c": run.temperature_tolerance_c,
         }
-        (tmp / "roi.json").write_text(json.dumps(info, indent=2, allow_nan=False, default=_json_default))
+        (tmp / "roi.json").write_text(json.dumps(info, indent=2, allow_nan=False))
         if extra is not None:
             extra(tmp)
         os.rename(tmp, out_dir)
     except BaseException:
-        for p in tmp.iterdir():
-            p.unlink()
-        tmp.rmdir()
+        shutil.rmtree(tmp, ignore_errors=True)  # extra() may have left subdirectories
         raise
     return out_dir
-
-
-def _json_default(value):
-    raise TypeError(f"Cannot store {type(value).__name__} in roi.json")
 
 
 def _provenance(run: CameraRun) -> dict:
