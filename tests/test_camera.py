@@ -259,22 +259,30 @@ def main():
         cp.hdx_box.setChecked(False)
         print("camera + HDX together OK")
 
-        # 4) Abort during a camera-only scan keeps every completed frame; the aborted camera is released.
+        # 4) Abort during a camera-only scan keeps every completed frame. Abort lands while settling
+        # (no exposure running), so the lent camera process survives (abort mid-exposure: test_scan.py).
         cam.exp_spin.setValue(1000)
         cp.start_spin.setValue(500)
         cp.stop_spin.setValue(560)
         cp.dark_chk.setChecked(False)
+        cp.settle_spin.setValue(3)
         cp.start()
         wait(app, lambda: len(cp.rows) >= 1, what="first point before abort")
+        wait(app, lambda: cp.worker is not None and cp.worker.coordinator is not None
+             and cp.worker.coordinator.state.value == "Settling", what="settling before abort")
+        n_logs = len(logs)
         cp.abort()
         wait(app, lambda: cp.worker is None, what="abort")
         m, good, problems = load_verified(cp.run_dir)
         assert m["status"] == "aborted" and len(good) >= 1
         assert not any("checksum" in p or "missing" in p for p in problems), problems
         assert not list(cp.run_dir.glob("*.tmp"))
-        wait(app, lambda: cam.client is None, what="aborted camera released")
-        assert any("reconnect" in line for line in logs)
-        print("abort keeps verified frames; aborted camera process released OK")
+        cp.settle_spin.setValue(0)
+        wait(app, lambda: cam.client is not None and cam.live_btn.isEnabled(), what="camera returned after abort")
+        assert cam.client.is_running and not any("reconnect" in line for line in logs[n_logs:]), logs[n_logs:]
+        print("abort while settling keeps verified frames and the camera process OK")
+        cam.connect_btn.click()  # disconnect: step 5 needs the tab without a camera
+        wait(app, lambda: cam.client is None and not cam.busy, what="disconnect after abort")
 
         # 5) Camera tab not connected: the scan owns its own process (and closes it).
         cam.exp_spin.setValue(5)
