@@ -10,13 +10,12 @@ from __future__ import annotations
 import datetime as dt
 import shutil
 import tempfile
-import threading
 import time
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
                                QLabel, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout,
@@ -24,7 +23,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGridLayout, Q
 
 from acquisition.camera_measurement import record_camera_frame
 from analysis.roi_analysis import describe_pixel
-from devices.asi_camera import ASICameraClient, CameraError, controls_summary, usb_summary
+from devices.asi_camera import ASICameraClient, controls_summary, usb_summary
+from gui.camera_live import CameraHandover, CameraLiveThread  # noqa: F401  re-exported for older imports
 from gui.widgets import IntSpinBox, NumberSpinBox, commit_spinboxes, hint, set_role, set_state, side_column
 from gui.workers import run_task
 
@@ -34,102 +34,6 @@ LIVE_TEXT = {False: "▶  Start Live", True: "■  Stop Live"}
 RECONNECT_HINT = ("Camera lost. Unplug the camera USB cable and plug it back in (a direct USB3 port, no USB2 "
                   "hub), wait about 10 s, then press Connect.")
 LOST_MARKERS = ("ASI error 16", "ASI error 4", "ASI error 5", "USB device disappeared", "camera handle lost")
-
-
-class CameraLiveThread(QThread):
-    """Preview loop: EXPOSE into the temp folder -> load -> delete. Only the newest frame is kept
-    (the GUI pulls it on a timer), so neither memory nor disk use can grow while previewing."""
-
-    error = Signal(str)
-    applied = Signal(dict)
-    saved = Signal(str)
-    save_failed = Signal(str)
-
-    def __init__(self, client, preview_dir: Path, settings: tuple, parent=None):
-        super().__init__(parent)
-        self.client, self.preview_dir = client, preview_dir
-        self._running = True
-        self._lock = threading.Lock()
-        self._latest = None
-        self._settings = settings  # applied before the first preview frame
-        self._cooler: tuple[bool, int] | None = None
-        self._save_root: tuple[Path, str] | None = None  # (folder, frame kind)
-        self.frames = 0
-
-    def stop(self):
-        self._running = False
-
-    def request_settings(self, settings: tuple):
-        with self._lock:
-            self._settings = settings
-
-    def request_cooler(self, on: bool, target_c: int):
-        with self._lock:
-            self._cooler = (on, target_c)
-
-    def request_save(self, root: Path, kind: str = "camera_frame"):
-        with self._lock:
-            self._save_root = (root, kind)
-
-    def take_latest(self):
-        with self._lock:
-            frame, self._latest = self._latest, None
-        return frame
-
-    def run(self):
-        while self._running:
-            with self._lock:
-                settings, self._settings = self._settings, None
-                cooler, self._cooler = self._cooler, None
-                save, self._save_root = self._save_root, None
-            try:
-                if settings is not None:
-                    self.applied.emit(self.client.configure(*settings))
-                if cooler is not None:
-                    self.client.set_cooler(*cooler)
-                    self.applied.emit(self.client.settings)  # configured before the first frame
-                if save is not None:
-                    try:
-                        session = record_camera_frame(self.client, *save)
-                    except CameraError:
-                        raise
-                    except Exception as exc:  # e.g. disk full: preview continues, nothing is overwritten
-                        self.save_failed.emit(str(exc))
-                        continue
-                    meta = session.manifest["points"][0]["camera"]
-                    frame = np.load(session.root / meta["file"], allow_pickle=False)
-                    self.saved.emit(str(session.root))
-                else:
-                    path = self.preview_dir / f"preview_{self.frames:06d}.npy"
-                    try:
-                        meta = self.client.expose(path)
-                        frame = np.load(path, allow_pickle=False)
-                    finally:
-                        path.unlink(missing_ok=True)
-                        Path(str(path) + ".tmp").unlink(missing_ok=True)
-                    if frame.dtype != np.dtype("uint16") or frame.ndim != 2:
-                        raise CameraError("Camera returned an invalid RAW16 frame")
-            except Exception as exc:
-                if self._running:  # an abort requested by stop/close is not an error
-                    self.error.emit(str(exc))
-                return
-            self.frames += 1
-            with self._lock:
-                self._latest = (frame, meta)
-
-
-class CameraHandover:
-    """Lend the camera client to a scan after the preview thread has stopped."""
-
-    def __init__(self, threads: list[QThread], client):
-        self.threads, self.client = threads, client
-
-    def acquire(self, aborted) -> ASICameraClient | None:
-        for thread in self.threads:
-            while not thread.wait(100):
-                if aborted():
-                    return None
-        return self.client if self.client is not None and self.client.is_running else None
 
 
 class CameraPanel(QWidget):
@@ -312,7 +216,8 @@ class CameraPanel(QWidget):
         for w in (self.exp_spin, self.gain_spin, self.offset_spin, self.bin_spin):
             w.valueChanged.connect(self._auto_apply)
         self.cooler_chk.toggled.connect(self._apply_cooler)
-        self.target_spin.valueChanged.connect(self._apply_cooler)
+        # One COOLER command per finished edit, not one per wheel/arrow step.
+        self.target_spin.editingFinished.connect(self._apply_cooler)
         for key, button in (("F5", self.live_btn), ("Ctrl+S", self.save_btn)):
             QShortcut(QKeySequence(key), self, lambda b=button: b.isVisible() and b.isEnabled() and b.click())
 
@@ -423,13 +328,14 @@ class CameraPanel(QWidget):
         if self.client is None or self.busy:
             return
         client = self.client
+        note = self._cooler_note()
         self._busy = True
         self._update_state()
 
         def done():
             self._busy = False
             self._release_client()
-            self.log_message.emit("Camera disconnected")
+            self.log_message.emit("Camera disconnected" + note)
 
         run_task(client.close, on_finished=done)
 
@@ -475,8 +381,18 @@ class CameraPanel(QWidget):
         for thread in list(self._stopping):
             thread.wait(5000)
         if self.client is not None:
+            note = self._cooler_note()
             self.client.close()
+            if note:
+                self.log_message.emit("Camera closed" + note)
         self._release_client()
+
+    def _cooler_note(self) -> str:
+        """Policy: the TEC is deliberately left as it is on disconnect/exit (never switched off here);
+        the log records that it is still on."""
+        c = ((self.client.settings if self.client is not None else None) or {}).get("controls") or {}
+        on, target = ((c.get(k) or {}).get("value") for k in ("cooler_on", "target_temp_c"))
+        return f"; cooler left ON at {target} °C" if on else ""
 
     def _apply(self):
         settings = self.settings_tuple()
@@ -502,12 +418,19 @@ class CameraPanel(QWidget):
                  on_result=lambda r: self._show_applied(client.settings) if client.settings else self._show_controls(r),
                  on_error=self._command_failed, on_finished=self._command_done)
 
-    def _show_controls(self, s: dict):
+    def _show_controls(self, s: dict, sync_cooler: bool = True):
         text, warn = controls_summary(s)
         self.controls_lbl.setText(text)
         self.controls_lbl.setVisible(bool(text))
         set_state(self.controls_lbl, "warn" if warn else "")
-        self._cooler_supported = (s.get("controls") or {}).get("cooler_on") is not None
+        c = s.get("controls") or {}
+        self._cooler_supported = c.get("cooler_on") is not None
+        if sync_cooler and self._cooler_supported:  # the camera's state, not a restored/stale form value
+            self.cooler_chk.blockSignals(True)
+            self.cooler_chk.setChecked(bool(c["cooler_on"]["value"]))
+            self.cooler_chk.blockSignals(False)
+            if c.get("target_temp_c") is not None:
+                self.target_spin.setValue(int(c["target_temp_c"]["value"]))
 
     def _show_applied(self, s: dict):
         self._show_usb(s)
@@ -614,16 +537,13 @@ class CameraPanel(QWidget):
         latest = self._live.take_latest()
         if latest is None:
             return
-        frame, meta = latest
+        frame, meta, st = latest  # statistics come from the live thread
         self._shown_settings = meta.get("settings")
         if self._shown_settings and meta.get("temperature_c") is not None:  # live sensor temperature
-            self._show_controls({**self._shown_settings, "temperature_c": meta["temperature_c"]})
-        maximum = self.client.info.get("max_intensity", 65535) if self.client is not None else 65535
+            # A frame may predate a cooler command still queued: only CONFIG/COOLER replies set the checkbox.
+            self._show_controls({**self._shown_settings, "temperature_c": meta["temperature_c"]}, sync_cooler=False)
         if self.auto_chk.isChecked():  # display scaling only: the RAW16 array is never modified
-            step = max(1, int(np.sqrt(frame.size / 250_000)))
-            lo, hi = np.percentile(frame[::step, ::step], (0.5, 99.5))
-            levels = (float(lo), float(hi) if hi > lo else float(lo) + 1)
-            self.image.setImage(frame, autoLevels=False, levels=levels)
+            self.image.setImage(frame, autoLevels=False, levels=st["levels"])
         else:  # manual: keep the levels set from the histogram region
             self.image.setImage(frame, autoLevels=False)
         self.stack.setCurrentWidget(self.page)
@@ -631,10 +551,9 @@ class CameraPanel(QWidget):
         elapsed = time.monotonic() - self._fps_clock
         if elapsed >= 1:
             self.fps, self._shown, self._fps_clock = self._shown / elapsed, 0, time.monotonic()
-        saturated = int(np.count_nonzero(frame >= maximum))
-        zeros = int(np.count_nonzero(frame == 0))
+        saturated, zeros = st["saturated"], st["zeros"]
         self.stats_lbl.setText(f"{frame.shape[1]}×{frame.shape[0]} px · {self.fps:.1f} fps · "
-                               f"min {int(frame.min())}  max {int(frame.max())}  mean {frame.mean():.1f}")
+                               f"min {st['min']}  max {st['max']}  mean {st['mean']:.1f}")
         self.sat_lbl.setText(f"Saturated: {saturated} px" + (f" · zero: {zeros} px" if zeros else ""))
         self.stats_lbl.show()
         self.sat_lbl.show()
