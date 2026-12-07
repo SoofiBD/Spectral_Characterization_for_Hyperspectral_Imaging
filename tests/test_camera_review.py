@@ -213,6 +213,7 @@ class AnalysisTests(unittest.TestCase):
             ra.export(run, BOXES, out)
 
         def broken(tmp):
+            (tmp / "plots").mkdir()  # a subdirectory left behind must not block the cleanup
             raise RuntimeError("plot failed")
         with self.assertRaises(RuntimeError):
             ra.export(run, BOXES, self.tmp / "data" / "run_a_roi_2", extra=broken)

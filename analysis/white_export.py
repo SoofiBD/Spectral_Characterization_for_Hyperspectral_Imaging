@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 from acquisition.archive import load_raw
 from acquisition.session import load_verified, save_spectra, file_record, utc_now
+from analysis.references import check_dark, check_white_pair
 
 
 def _corrected(root, manifest, point):
@@ -13,11 +14,10 @@ def _corrected(root, manifest, point):
     z = load_raw(root, point['hdx']['file'])
     axis, scans = z['wavelength_nm'], z['raw_scans']
     z = load_raw(root, ref['file'])
-    if not np.array_equal(axis, z['wavelength_nm']) or z['mean_raw'].shape != axis.shape:
-        raise ValueError('Spectrometer dark wavelength axis/shape mismatch')
     dark = z['mean_raw']
-    if ref['integration_ms'] != point['hdx']['integration_ms']:
-        raise ValueError('Spectrometer dark integration mismatch')
+    check_dark('Spectrometer spectrum', point['hdx']['integration_ms'], ref['integration_ms'], axis.shape, dark.shape)
+    if not np.array_equal(axis, z['wavelength_nm']):
+        raise ValueError('Spectrometer dark wavelength axis mismatch')
     return axis, scans.mean(axis=0) - dark, scans
 
 
@@ -27,12 +27,9 @@ def export_white_spectra(session_dir: Path, white_dir: Path, out_dir: Path):
         raise ValueError('Export directory must be outside acquisition directories')
     sm, sp, errors = load_verified(sample)
     wm, wp, white_errors = load_verified(white)
-    if errors or white_errors or wm['status'] != 'complete' or wm['parameters'].get('kind') != 'white':
-        raise ValueError('White normalization requires intact runs and a complete white reference')
-    if sm['devices']['spectrometer']['info'] != wm['devices']['spectrometer']['info']:
-        raise ValueError('White reference spectrometer identity mismatch')
-    if sm['devices']['spectrometer']['simulated'] != wm['devices']['spectrometer']['simulated']:
-        raise ValueError('White reference device mode mismatch')
+    if errors:
+        raise ValueError('White normalization requires an intact sample run')
+    check_white_pair(sm, wm, white_errors, device='spectrometer')
     lookup = {(p['direction'], p['target_nm']): p for p in wp if 'hdx' in p}
     prepared = []
     for point in sp:

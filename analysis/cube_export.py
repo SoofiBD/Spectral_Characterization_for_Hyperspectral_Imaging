@@ -5,10 +5,10 @@ import json
 from pathlib import Path
 import numpy as np
 from acquisition.archive import load_raw
-from acquisition.session import MANIFEST, camera_frames, file_record, load_verified, utc_now
+from acquisition.session import camera_frames, load_verified, utc_now
+from analysis.references import check_camera_frame, check_temperature, check_white_pair, session_dark
 
 CUBE_VERSION = "5"  # 3: band names, camera identity/settings; 4: dark source; 5: camera frames per point (mean)
-SETTING_KEYS = ("exposure_us", "gain", "offset", "bin", "roi", "format")
 
 
 def _text(value) -> str:
@@ -43,82 +43,23 @@ def read_envi_header(path: Path) -> dict:
     return out
 
 
-def _settings(value):
-    return {key: value[key] for key in SETTING_KEYS}
-
-
-def _temperature(a, b, tolerance):
-    if a is not None and b is not None:
-        if not np.isfinite(a) or not np.isfinite(b) or abs(a - b) > tolerance:
-            raise ValueError("Reference temperature does not match frame; retake reference")
-
-
-def mean_dark(root: Path, ref: dict) -> np.ndarray:
-    """A camera dark reference as one array: its single RAW16 frame, or the float64 mean of its
-    repeat frames (all 2D uint16 of one shape and one exposure)."""
-    recs = camera_frames(ref)
-    frames = [load_raw(root, r["file"]) for r in recs]
-    if any(f.dtype != np.uint16 or f.ndim != 2 or f.shape != frames[0].shape for f in frames):
-        raise ValueError("Camera dark must be 2D RAW16 uint16 frames of one shape")
-    if any(r["exposure_us"] != ref["exposure_us"] for r in recs):
-        raise ValueError("Camera dark frames differ in exposure")
-    return frames[0] if len(frames) == 1 else np.mean(frames, axis=0, dtype=np.float64)
-
-
-def separate_dark(dark_root: Path, manifest: dict) -> tuple[np.ndarray, dict, dict]:
-    """(dark array, record, source) from a separately recorded camera dark (Camera tab, Take Dark).
-    It must come from the same camera with the same settings; exposure, shape and temperature are
-    checked against every frame by the caller."""
-    dark_root = Path(dark_root).resolve()
-    dm, dp, problems = load_verified(dark_root)
-    if problems or dm["status"] != "complete" or dm.get("parameters", {}).get("kind") != "camera_dark" or len(dp) != 1:
-        raise ValueError("Dark run must be one complete, verified camera dark (Camera tab → Take Dark)")
-    for key in ("serial", "model", "simulated"):
-        if dm["devices"]["camera"].get(key) != manifest["devices"]["camera"].get(key):
-            raise ValueError("Dark run was recorded with a different camera")
-    record = dp[0]["camera"]
-    if _settings(record.get("settings", dm["camera_settings"])) != _settings(manifest["camera_settings"]):
-        raise ValueError("Dark run settings (exposure, gain, offset, bin, ROI) do not match this run")
-    source = {"kind": "separate run", "session": str(dark_root), "manifest": file_record(dark_root, MANIFEST),
-              "reference": record}
-    return mean_dark(dark_root, record), record, source
-
-
-def session_dark(root: Path, manifest: dict, dark_root: Path | None = None):
-    """(dark array or None, its record or None, source) for a run: its own camera_dark, else a
-    separately recorded dark run, else none. A run with its own dark never uses another one."""
-    ref = manifest.get("references", {}).get("camera_dark")
-    if ref and dark_root is not None:
-        raise ValueError("This run has its own camera dark; a separate dark run is not used")
-    if ref:
-        if _settings(ref.get("settings", manifest["camera_settings"])) != _settings(manifest["camera_settings"]):
-            raise ValueError("Camera dark settings do not match the session")
-        dark, source = mean_dark(root, ref), {"kind": "own", "reference": ref}
-    elif dark_root is not None:
-        dark, ref, source = separate_dark(dark_root, manifest)
-    else:
-        return None, None, {"kind": "none"}
-    return dark, ref, source
-
-
-def _band(root, manifest, point, temperature_tolerance_c, dark, ref):
-    """Mean of the point's verified repeat frames (one frame in older runs), minus the dark."""
-    settings = _settings(manifest["camera_settings"])
-    raws = []
+def _band(root, manifest, point, temperature_tolerance_c, dark, ref, saturation=None):
+    """Mean of the point's verified repeat frames (one frame in older runs), minus the dark.
+    saturation (white reference): refuse frames that reach this RAW16 level."""
+    total, n = None, 0
     for rec in camera_frames(point["camera"]):
-        if _settings(rec.get("settings", manifest["camera_settings"])) != settings:
-            raise ValueError("Frame settings do not match session")
         raw = load_raw(root, rec["file"])
-        if raw.dtype != np.dtype("uint16") or raw.ndim != 2 or (raws and raw.shape != raws[0].shape):
+        if raw.dtype != np.dtype("uint16") or raw.ndim != 2 or (total is not None and raw.shape != total.shape):
             raise ValueError("Camera frame must be a 2D RAW16 uint16 array")
-        if rec["exposure_us"] != settings["exposure_us"]:
-            raise ValueError("Frame exposure does not match session")
-        if dark is not None:
-            if dark.shape != raw.shape or ref["exposure_us"] != rec["exposure_us"]:
-                raise ValueError("Camera dark shape/exposure does not match frames")
-            _temperature(ref.get("temperature_c"), rec.get("temperature_c"), temperature_tolerance_c)
-        raws.append(raw)
-    band = np.mean(raws, axis=0, dtype=np.float64).astype(np.float32)  # one frame: exactly raw as float32
+        check_camera_frame(rec, manifest, raw.shape, dark, ref, temperature_tolerance_c)
+        if saturation is not None and np.any(raw >= saturation):
+            raise ValueError("White reference is saturated")
+        if total is None:  # running sum: one frame in memory at a time
+            total = raw.astype(np.float64)
+        else:
+            total += raw
+        n += 1
+    band = (total / n).astype(np.float32)  # one frame: exactly raw as float32
     if dark is not None:
         band -= dark.astype(np.float32)
     return band
@@ -147,13 +88,10 @@ def export_envi(session_dir: Path, out_dir: Path, direction: str = "forward",
     if white_session:
         white_session = Path(white_session).resolve()
         wm, wp, issues = load_verified(white_session)
-        if issues or wm["status"] != "complete" or wm["parameters"].get("kind") != "white":
-            raise ValueError("White reference must be a complete, verified white-reference run")
-        if _settings(wm["camera_settings"]) != _settings(manifest["camera_settings"]):
-            raise ValueError("White reference settings do not match sample")
-        for key in ("serial", "model", "simulated"):
-            if wm["devices"]["camera"].get(key) != manifest["devices"]["camera"].get(key):
-                raise ValueError("White reference camera identity does not match sample")
+        check_white_pair(manifest, wm, issues)
+        maximum = wm["devices"]["camera"].get("max_intensity")
+        if maximum is None or not np.isfinite(maximum) or not 0 < maximum <= 65535:
+            raise ValueError("White reference driver must report its RAW16 saturation level")
         wdark, wref, _ = session_dark(white_session, wm)
         if dark is None or wdark is None:
             raise ValueError("White correction requires dark references for both runs")
@@ -175,16 +113,11 @@ def export_envi(session_dir: Path, out_dir: Path, direction: str = "forward",
                     raise ValueError("Frame shape changed")
                 if wm is not None:
                     ref = white[pt["target_nm"]]
-                    flat = _band(white_session, wm, ref, temperature_tolerance_c, wdark, wref)
+                    flat = _band(white_session, wm, ref, temperature_tolerance_c, wdark, wref, maximum)
                     if flat.shape != band.shape:
                         raise ValueError("White reference shape does not match sample")
-                    _temperature(ref["camera"].get("temperature_c"), pt["camera"].get("temperature_c"),
-                                 temperature_tolerance_c)
-                    maximum = wm["devices"]["camera"].get("max_intensity")
-                    if maximum is None or not np.isfinite(maximum) or not 0 < maximum <= 65535:
-                        raise ValueError("White reference driver must report its RAW16 saturation level")
-                    if any(np.any(load_raw(white_session, r["file"]) >= maximum) for r in camera_frames(ref["camera"])):
-                        raise ValueError("White reference is saturated")
+                    check_temperature(ref["camera"].get("temperature_c"), pt["camera"].get("temperature_c"),
+                                      temperature_tolerance_c)
                     valid = np.isfinite(flat) & (flat > 0)
                     invalid += int(np.count_nonzero(~valid))
                     band = np.divide(band, flat, out=np.full_like(band, np.nan), where=valid)
