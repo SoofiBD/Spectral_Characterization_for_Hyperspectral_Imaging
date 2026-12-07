@@ -143,7 +143,9 @@ def test_gui():
     assert manifest["sample"] == "lamel+bant" and manifest["note"] == "" and manifest["parameters"]["camera_frames"] == 2
     assert all(len(pt["camera"]["frames"]) == 2 for pt in manifest["points"])
     assert len(manifest["references"]["camera_dark"]["frames"]) == 2
-    hdr = cp.export_cube()
+    cp.export_cube()
+    wait_until(app, lambda: not cp.busy)
+    hdr = cp.last_cube
     assert hdr and "bands = 3" in hdr.read_text(), hdr
     print("camera scan + ENVI OK:", hdr)
     print("GUI OK:", cp.summary_lbl.text().replace("\n", " | "))

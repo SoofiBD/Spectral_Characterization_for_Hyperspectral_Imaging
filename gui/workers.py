@@ -37,6 +37,10 @@ class Task(QRunnable):
 _active_tasks: set[Task] = set()  # keep Python wrappers alive until the task finishes
 
 
+def active_count() -> int:
+    return len(_active_tasks)
+
+
 def run_task(fn, *args, on_result=None, on_error=None, on_finished=None, **kwargs) -> Task:
     task = Task(fn, *args, **kwargs)
     task.setAutoDelete(False)

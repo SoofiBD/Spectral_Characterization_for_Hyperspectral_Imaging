@@ -205,7 +205,9 @@ def main():
         assert len(cp.rows) == 1 and "measured_peak" not in cp.rows[0] and cp.rows[0]["camera_mean_counts"] > 0
         assert not cp.pdf_btn.isEnabled() and cp.envi_btn.isEnabled() and not cp.white_spectra_btn.isEnabled()
         assert "Camera frames: 1" in cp.summary_lbl.text()
-        hdr = cp.export_cube()
+        cp.export_cube()
+        wait(app, lambda: not cp.busy, what="ENVI export")
+        hdr = cp.last_cube
         assert hdr and "bands = 1" in hdr.read_text()
 
         cam.exp_spin.setValue(5)
@@ -218,9 +220,13 @@ def main():
         run = cp.run_dir
         assert json.loads((run / "manifest.json").read_text())["status"] == "complete"
         assert len(cp.rows) == 5 and cp.last_csv.is_file()
-        hdr = cp.export_cube()
+        cp.export_cube()
+        wait(app, lambda: not cp.busy, what="ENVI export")
+        hdr = cp.last_cube
         assert "bands = 3" in hdr.read_text()
-        again = cp.export_cube()  # a second export goes to a new folder; the first cube is kept
+        cp.export_cube()
+        wait(app, lambda: not cp.busy, what="second ENVI export")
+        again = cp.last_cube  # a second export goes to a new folder; the first cube is kept
         assert again.parent != hdr.parent and hdr.is_file() and run not in again.parents
         assert cp.last_csv == run.parent / f"{run.name}_summary.csv" and not (run / "summary.csv").exists()
         try:
@@ -234,7 +240,8 @@ def main():
         assert len(cp.rows) == 5 and cp.run_dir == run and cp.table.rowCount() == 5
         QFileDialog.getExistingDirectory = lambda *a, **k: str(run)
         cp.rows.clear()
-        cp.load_run()  # reopen manifest: camera rows come back without spectral metrics
+        cp.load_run()
+        wait(app, lambda: not cp.busy, what="run load")  # reopen manifest: camera rows come back without spectral metrics
         assert len(cp.rows) == 5 and all("camera_mean_counts" in r for r in cp.rows)
         assert cp.envi_btn.isEnabled() and not cp.pdf_btn.isEnabled()
         print("camera + simulated Arduino without HDX: handover, 1 point, 500-520 nm, ENVI, reopen OK")
