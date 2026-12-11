@@ -365,7 +365,9 @@ class ScanCoordinator:
                                  getattr(self.hdx, "dark_captured_utc", None), bool(self.p["measure_dark"]))
         if self._camera_dark is not None and "camera_dark" not in s.manifest["references"]:
             # Settings travel with the reference so analysis can refuse a mismatched dark
-            s.set_reference("camera_dark", {**self._camera_dark, "settings": s.manifest["camera_settings"]})
+            # the dark's own settings (kept by _expose only when they differ from the session's)
+            settings = self._camera_dark.get("settings", s.manifest["camera_settings"])
+            s.set_reference("camera_dark", {**self._camera_dark, "settings": settings})
         # White (flat) references are separate measurements and are not taken by this scan.
 
     def _session_info(self) -> dict:

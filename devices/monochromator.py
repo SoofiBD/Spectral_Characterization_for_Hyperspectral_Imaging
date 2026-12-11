@@ -38,11 +38,12 @@ MOVE_TIMEOUT_S = 600.0   # GOTO / HOME
 RESET_TIMEOUT_S = 120.0  # RESET
 SIMULATED_PORT = "SIMULATED"
 
-# Real nm per firmware nm. 1.0 since 2026-12-03: the lab reports that the current firmware moves to
-# the commanded wavelength without drift (confirmed with the other program version in use). The
-# 2026-10-16 software fix (0.9882, docs/FIRMWARE_CALIBRATION.md) would now correct twice. The
-# conversion code stays: runs record the value used as devices.monochromator.nm_scale.
-NM_SCALE = 1.0
+# Real nm per firmware nm. 0.9873 since 2026-12-11: counter check after SET:399.6, moving up only,
+# GOTO 500/600/700 -> counter 498.4/597.4/696.1 (fit slope 0.9873, max residual 0.21 nm). This
+# matches the 2026-10-16 value 0.9882 (docs/FIRMWARE_CALIBRATION.md); the 2026-12-03 report that the
+# firmware needs no correction (NM_SCALE 1.0) did not hold on this setup. Runs record the value used
+# as devices.monochromator.nm_scale. If the firmware constant is ever fixed, set this back to 1.0.
+NM_SCALE = 0.9873
 
 
 class MonochromatorError(Exception):
@@ -292,11 +293,13 @@ class MonochromatorController:
             raise MonochromatorError(f"Cannot parse position from '{line}'") from exc
 
     def goto(self, wavelength_nm: float, timeout: float = MOVE_TIMEOUT_S) -> float:
+        self.position_nm = None  # unknown until the move reports DONE
         lines = self.query(f"GOTO:{self._fw(wavelength_nm)}", ("OK:DONE",), timeout)
         self.position_nm = self._parse_position(lines[-1])
         return self.position_nm
 
     def home(self, timeout: float = MOVE_TIMEOUT_S) -> float:
+        self.position_nm = None  # unknown until the move reports DONE
         lines = self.query("HOME", ("OK:DONE",), timeout)
         self.position_nm = self._parse_position(lines[-1])
         return self.position_nm
@@ -309,6 +312,7 @@ class MonochromatorController:
 
     def reset(self, back_nm: float, timeout: float = RESET_TIMEOUT_S) -> float:
         """RESET:<nm>: MOVE BACK by back_nm, then the firmware calls that position 0."""
+        self.position_nm = None  # unknown until the move reports DONE
         lines = self.query(f"RESET:{self._fw(back_nm)}", ("OK:RESET_DONE",), timeout)
         self.position_nm = self._parse_position(lines[-1])
         return self.position_nm
@@ -332,6 +336,8 @@ class MonochromatorController:
                 cmd = f"{name.strip().upper()}:{self._fw(float(arg))}"
             except ValueError:
                 pass  # let the firmware reply ERROR for a bad argument
+        if upper.startswith(("GOTO:", "RESET:")) or upper == "HOME":
+            self.position_nm = None  # unknown until the move reports DONE
         if upper.startswith("GOTO:") or upper == "HOME":
             lines = self.query(cmd, ("OK:DONE",), timeout)
             self.position_nm = self._parse_position(lines[-1])

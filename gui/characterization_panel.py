@@ -489,9 +489,12 @@ class CharacterizationPanel(QWidget):
                                 "The monochromator position is unknown. Use POS on the Monochromator tab and compare "
                                 "it with the physical counter; correct a mismatch with SET (no motion) before scanning.")
             return None
+        # 0 nm is the firmware's HOME / RESET value; it rarely matches the counter.
+        reset_note = ("WARNING: 0 nm is what the Arduino reports after HOME or RESET. "
+                      "Read the counter and use SET on the Monochromator tab first.\n\n" if reported == 0 else "")
         answer = QMessageBox.question(
             self, "Confirm monochromator position",
-            f"The Arduino reports {reported:g} nm.\n\nDoes the physical wavelength counter show the same value?\n\n"
+            f"{reset_note}The Arduino reports {reported:g} nm.\n\nDoes the physical wavelength counter show the same value?\n\n"
             "If unsure, choose No and check with POS. SET only defines the position; HOME and RESET move the grating.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:

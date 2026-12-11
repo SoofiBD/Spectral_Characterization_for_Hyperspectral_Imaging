@@ -172,6 +172,7 @@ class ASICameraClient:
                   roi: tuple[int, int, int, int] = (0, 0, 0, 0)) -> dict:
         """Apply settings; returns what the camera actually applied (RAW16 always)."""
         x, y, w, h = roi
+        self.settings = None  # CONFIG may apply partly before failing: no frames until it succeeds
         self.settings = self._command(
             f"CONFIG {int(exposure_us)} {int(gain)} {int(offset)} {int(binning)} {x} {y} {w} {h}",
             COMMAND_TIMEOUT_S)

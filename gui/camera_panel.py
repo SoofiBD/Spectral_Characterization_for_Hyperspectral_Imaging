@@ -466,6 +466,8 @@ class CameraPanel(QWidget):
             thread.applied.connect(self._show_applied)
             thread.saved.connect(self._on_saved)
             thread.save_failed.connect(lambda m: self.log_message.emit(f"Frame not saved: {m}"))
+            # connected before start(): a finish between stop_live's isRunning() check and a later connect is never missed
+            thread.finished.connect(lambda t=thread: self._on_thread_finished(t))
             self._live = thread
             self._shown, self._fps_clock = 0, time.monotonic()
             thread.start()
@@ -486,8 +488,7 @@ class CameraPanel(QWidget):
         if abort and self.client is not None:
             self.client.abort()
         if thread.isRunning():
-            self._stopping.add(thread)
-            thread.finished.connect(lambda t=thread: self._on_thread_finished(t))
+            self._stopping.add(thread)  # removed by the finished signal connected in _toggle_live
         else:
             self._on_thread_finished(thread)
         if self.live_btn.isChecked():
