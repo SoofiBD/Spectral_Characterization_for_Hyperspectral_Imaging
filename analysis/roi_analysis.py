@@ -25,7 +25,7 @@ import numpy as np
 
 from acquisition.archive import load_raw
 from acquisition.session import MANIFEST, camera_frames, file_record, load_verified, utc_now
-from analysis.references import check_camera_frame, check_temperature, check_white_pair, session_dark
+from analysis.references import check_camera_frame, check_temperature, check_white_pair, dark_candidates, match_dark
 
 ROI_VERSION = "1"
 MIN_SNR = 3.0          # a denominator below MIN_SNR standard errors gives no ratio
@@ -54,35 +54,35 @@ class CameraRun:
     manifest: dict
     points: list[dict]
     problems: list[str]
-    dark: np.ndarray
     frames: list  # per point: its RAW16 frame, or a FrameMean of its repeats
+    darks: list  # per point: its matching dark (shared between points), or None
+    dark_sources: list  # per point: DarkCandidate.source of its dark, or None
     max_intensity: float | None
     temperature_tolerance_c: float
-    dark_source: dict  # {"kind": "own" | "separate run" | "none", ...}
+    has_dark: bool  # a candidate dark exists: points without a match are flagged, else raw counts
     shape: tuple[int, int] = field(init=False)
 
     def __post_init__(self):
-        self.shape = tuple(self.dark.shape)
+        self.shape = tuple(self.frames[0].shape)
 
     @property
     def kind(self) -> str:
         return self.manifest.get("parameters", {}).get("kind", "sample")
 
-    @property
-    def has_dark(self) -> bool:
-        return self.dark_source["kind"] != "none"
+    def dark_label(self, i: int) -> str:
+        source = self.dark_sources[i]
+        return "none" if source is None else "own" if source["kind"] == "own" else Path(source["session"]).name
 
     def geometry(self) -> dict:
         settings = self.manifest["camera_settings"]
         return {"shape": list(self.shape), **{k: settings.get(k) for k in GEOMETRY_KEYS}}
 
 
-def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root: Path | None = None,
-                    use_dark: bool = True) -> CameraRun:
-    """Verified camera points of a run plus its dark; refuses any dark that does not match.
-    The dark is the run's own camera_dark, else a separately recorded dark run (dark_root), else
-    none: then signals are raw counts (dark_source kind "none") and white correction is refused.
-    use_dark=False skips every dark (e.g. one at another temperature) and gives that raw-count view."""
+def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root: Path | None = None) -> CameraRun:
+    """Verified camera points of a run plus, per point, the matching dark (analysis.references:
+    own camera_dark, camera_dark runs next to the run, dark_root; nearest temperature wins). A point
+    without a matching dark has None (flagged by analyze); a run without any candidate dark gives
+    raw counts. Several repeat frames share one dark: the first frame picks it, the rest must fit it."""
     if not math.isfinite(temperature_tolerance_c) or temperature_tolerance_c < 0:
         raise ValueError("Invalid reference temperature tolerance")
     root = Path(root).resolve()
@@ -93,30 +93,33 @@ def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root:
     if not points:
         raise ValueError("No verified camera frames at a scan wavelength in this run (Camera-tab recordings "
                          "and darks have none); check the manifest and recovery warnings")
-    if use_dark:
-        dark, ref, source = session_dark(root, manifest, dark_root)  # same rules as the ENVI export
-    else:
-        dark, ref, source = None, None, {"kind": "none", "dark_skipped": True}
-    frames = []
+    candidates = dark_candidates(root, manifest, dark_root)
+    frames, darks, sources = [], [], []
     for point in points:
         label = f"frame {point['index']} ({point['target_nm']:g} nm {point['direction']})"
-        if source["kind"] == "own" and "references" in point and "camera_dark" not in point["references"]:
-            raise ValueError(f"{label} was recorded before the camera dark")
-        repeats = []
-        for cam in camera_frames(point["camera"]):
+        repeats, recs = [], camera_frames(point["camera"])
+        for cam in recs:
             frame = load_raw(root, cam["file"], lazy=True)  # memory-mapped or tile-wise from the archive
             if frame.dtype != np.uint16 or frame.ndim != 2 or (frames and frame.shape != frames[0].shape) \
                     or (repeats and frame.shape != repeats[0].shape):
                 raise ValueError(f"{label}: frame must be 2D RAW16 with the run's shape")
-            check_camera_frame(cam, manifest, frame.shape, dark, ref, temperature_tolerance_c, label)
+            check_camera_frame(cam, manifest, frame.shape, temperature_tolerance_c=temperature_tolerance_c, label=label)
             repeats.append(frame)
+        # a point recorded before the run's own dark cannot use it
+        usable = [c for c in candidates if not (c.source["kind"] == "own" and "references" in point
+                                                and "camera_dark" not in point["references"])]
+        match = match_dark(recs[0], manifest, repeats[0].shape, usable, temperature_tolerance_c)
+        if match is not None and any(match_dark(r, manifest, repeats[0].shape, [match], temperature_tolerance_c)
+                                     is None for r in recs[1:]):
+            match = None
         frames.append(repeats[0] if len(repeats) == 1 else FrameMean(repeats))
-    if dark is None:  # no dark: subtract zero, signals are raw counts (read-only view, no frame-sized buffer)
-        dark = np.broadcast_to(np.uint16(0), frames[0].shape)
+        darks.append(match.dark if match else None)
+        sources.append(match.source if match else None)
     maximum = manifest.get("devices", {}).get("camera", {}).get("max_intensity")
     if maximum is not None and (not np.isfinite(maximum) or not 0 < maximum <= 65535):
         maximum = None
-    return CameraRun(root, manifest, points, problems, dark, frames, maximum, temperature_tolerance_c, source)
+    return CameraRun(root, manifest, points, problems, frames, darks, sources, maximum, temperature_tolerance_c,
+                     bool(candidates))
 
 
 def check_boxes(boxes, shape) -> tuple[Box, Box]:
@@ -164,11 +167,21 @@ def region_stats(frame, dark, box: Box, max_intensity=None) -> dict:
     x0, y0, x1, y1 = box
     raws = [np.asarray(f[y0:y1, x0:x1]) for f in getattr(frame, "frames", [frame])]
     raw = np.max(raws, axis=0)  # saturation: a pixel saturated in any repeat
-    signal = np.mean(raws, axis=0, dtype=np.float64) - np.asarray(dark[y0:y1, x0:x1], dtype=np.float64)
+    signal = np.mean(raws, axis=0, dtype=np.float64)
+    if dark is not None:  # None: raw counts
+        signal -= np.asarray(dark[y0:y1, x0:x1], dtype=np.float64)
     n = signal.size
     std = float(signal.std(ddof=1)) if n > 1 else float("nan")
     return {"mean": float(signal.mean()), "std": std, "sem": std / math.sqrt(n) if n > 1 else float("nan"),
             "n": n, "saturated": int(np.count_nonzero(raw >= max_intensity)) if max_intensity else None}
+
+
+def _stats(run: CameraRun, i: int, box: Box) -> dict:
+    """region_stats of point i with its own dark; NaN signal when the run has darks but not for this point."""
+    stats = region_stats(run.frames[i], run.darks[i], box, run.max_intensity)
+    if run.has_dark and run.darks[i] is None:
+        stats.update(mean=float("nan"), std=float("nan"), sem=float("nan"))
+    return stats
 
 
 def ratio(a: float, sa: float, b: float, sb: float) -> tuple[float, float, str]:
@@ -191,11 +204,10 @@ def analyze(run: CameraRun, boxes, white: CameraRun | None = None) -> list[dict]
     lookup = {}
     if white is not None:
         check_white(run, white)
-        lookup = {(p["direction"], p["target_nm"]): (p, f) for p, f in zip(white.points, white.frames)}
+        lookup = {(p["direction"], p["target_nm"]): (p, j) for j, p in enumerate(white.points)}
     rows = []
-    for point, frame in zip(run.points, run.frames):
-        sa = region_stats(frame, run.dark, a_box, run.max_intensity)
-        sb = region_stats(frame, run.dark, b_box, run.max_intensity)
+    for i, point in enumerate(run.points):
+        sa, sb = _stats(run, i, a_box), _stats(run, i, b_box)
         r, sr, why = ratio(sa["mean"], sa["sem"], sb["mean"], sb["sem"])
         row = {"index": point["index"], "direction": point["direction"], "target_nm": point["target_nm"],
                "reported_nm": point.get("reported_nm"), "temperature_c": point["camera"].get("temperature_c"),
@@ -203,21 +215,21 @@ def analyze(run: CameraRun, boxes, white: CameraRun | None = None) -> list[dict]
                "a_saturated": sa["saturated"],
                "b_mean": sb["mean"], "b_sem": sb["sem"], "b_std": sb["std"], "b_pixels": sb["n"],
                "b_saturated": sb["saturated"],
-               "ratio_a_b": r, "ratio_a_b_sem": sr}
-        flags = [why and f"ratio:{why}",
+               "ratio_a_b": r, "ratio_a_b_sem": sr, "dark": run.dark_label(i)}
+        flags = [run.has_dark and run.darks[i] is None and "no_matching_dark", why and f"ratio:{why}",
                  "a_saturated" if sa["saturated"] else "", "b_saturated" if sb["saturated"] else "",
                  "saturation_unknown" if run.max_intensity is None else ""]
         if white is not None:
             match = lookup.get((point["direction"], point["target_nm"]))
             if match is None:
                 raise ValueError(f"White reference has no {point['direction']} frame at {point['target_nm']:g} nm")
-            wpoint, wframe = match
+            wpoint, j = match
             check_temperature(wpoint["camera"].get("temperature_c"), point["camera"].get("temperature_c"),
                               run.temperature_tolerance_c,
                               f"{point['direction']} frame at {point['target_nm']:g} nm", "white reference")
             values = {}
             for name, box, stats in (("a", a_box, sa), ("b", b_box, sb)):
-                ws = region_stats(wframe, white.dark, box, white.max_intensity)
+                ws = _stats(white, j, box)
                 rel, srel, wwhy = ratio(stats["mean"], stats["sem"], ws["mean"], ws["sem"])
                 if ws["saturated"]:
                     rel, srel, wwhy = float("nan"), float("nan"), "white saturated"
@@ -225,6 +237,7 @@ def analyze(run: CameraRun, boxes, white: CameraRun | None = None) -> list[dict]
                 row.update({f"{name}_white_mean": ws["mean"], f"{name}_white_saturated": ws["saturated"],
                             f"{name}_reflectance": rel, f"{name}_reflectance_sem": srel})
                 flags.append(wwhy and f"{name}_white:{wwhy}")
+            flags.append(white.darks[j] is None and "white_no_matching_dark")
             (ra, sra), (rb, srb) = values["a"], values["b"]
             wr, swr, wwhy = ratio(ra, sra, rb, srb) if np.isfinite(ra) and np.isfinite(rb) else (
                 float("nan"), float("nan"), "reflectance missing")
@@ -246,17 +259,18 @@ def pixel_spectrum(run: CameraRun, x: int, y: int, white: CameraRun | None = Non
     lookup = {}
     if white is not None:
         check_white(run, white)
-        lookup = {(p["direction"], p["target_nm"]): f for p, f in zip(white.points, white.frames)}
+        lookup = {(p["direction"], p["target_nm"]): j for j, p in enumerate(white.points)}
     rows = []
-    for point, frame in zip(run.points, run.frames):
-        s = region_stats(frame, run.dark, box, run.max_intensity)
+    for i, point in enumerate(run.points):
+        s = _stats(run, i, box)
         row = {"direction": point["direction"], "target_nm": point["target_nm"],
-               "reported_nm": point.get("reported_nm"), "signal": s["mean"], "saturated": s["saturated"]}
+               "reported_nm": point.get("reported_nm"), "signal": s["mean"], "saturated": s["saturated"],
+               "dark": run.dark_label(i)}
         if white is not None:
-            wframe = lookup.get((point["direction"], point["target_nm"]))
-            if wframe is None:
+            j = lookup.get((point["direction"], point["target_nm"]))
+            if j is None:
                 raise ValueError(f"White reference has no {point['direction']} frame at {point['target_nm']:g} nm")
-            ws = region_stats(wframe, white.dark, box, white.max_intensity)
+            ws = _stats(white, j, box)
             ok = not ws["saturated"] and ws["mean"] > 0
             row["reflectance"] = s["mean"] / ws["mean"] if ok else float("nan")
         rows.append(row)
@@ -267,8 +281,7 @@ def export_pixel(run: CameraRun, x: int, y: int, path: Path, white: CameraRun | 
     """Write one pixel's spectrum (pixel_spectrum rows) as CSV to a new file outside the runs."""
     path = Path(path).resolve()
     sources = [run.root] + ([white.root] if white else [])
-    if run.dark_source["kind"] == "separate run":
-        sources.append(Path(run.dark_source["session"]))
+    sources += {Path(d["session"]) for d in run.dark_sources if d and d["kind"] == "separate run"}
     if any(p in path.parents for p in sources):
         raise ValueError("Export file must be outside acquisition directories")
     if path.exists():
@@ -276,7 +289,7 @@ def export_pixel(run: CameraRun, x: int, y: int, path: Path, white: CameraRun | 
     sensor = sensor_pixel(run.manifest["camera_settings"], run.shape, x, y)
     info = {"frame_x": x, "frame_y": y, "sensor_x": sensor[0] if sensor else None,
             "sensor_y": sensor[1] if sensor else None, "bin": sensor[2] if sensor else None,
-            "dark": run.dark_source["kind"], "session": run.root.name}
+            "session": run.root.name}
     rows = [{**r, **info} for r in pixel_spectrum(run, x, y, white)]
     tmp = path.with_name(f".{path.name}.partial")
     _csv(tmp, rows)
@@ -409,7 +422,7 @@ def _provenance(run: CameraRun) -> dict:
     return {"session": str(run.root), "manifest": file_record(run.root, MANIFEST), "status": m["status"],
             "kind": run.kind, "sample": m.get("sample", ""), "note": m.get("note", ""),
             "camera": m["devices"].get("camera"), "camera_settings": m["camera_settings"],
-            "dark_source": run.dark_source, "max_intensity": run.max_intensity,
+            "dark_sources": run.dark_sources, "max_intensity": run.max_intensity,
             "frames": [{"index": p["index"], "direction": p["direction"], "target_nm": p["target_nm"],
                         "file": p["camera"]["file"], "sha256": p["camera"]["sha256"],
                         "repeats": [{"file": r["file"], "sha256": r["sha256"]} for r in camera_frames(p["camera"])]}

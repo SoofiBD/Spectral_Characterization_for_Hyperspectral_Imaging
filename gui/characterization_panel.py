@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFormL
 
 from acquisition.coordinator import scan_summary, validate_params
 from analysis.cube_export import export_envi
-from analysis.references import TemperatureMismatch
 from analysis.roi_analysis import load_camera_run
 from analysis.white_export import export_white_spectra
 from analysis.session_analysis import load_results
@@ -687,32 +686,18 @@ class CharacterizationPanel(QWidget):
         if path is None:
             return
         white = self.white_path.text().strip()
-        chosen, dark = self._separate_dark(path, "show raw counts without dark subtraction")
-        if not chosen:
-            return
         tolerance = self.temp_tolerance.value()
 
-        def load():  # a dark at another temperature is not an error here: the operator may skip it
+        def opened(_run):
             try:
-                load_camera_run(Path(path), tolerance, Path(dark) if dark else None)
-            except TemperatureMismatch as exc:
-                return str(exc)
-            return None
-
-        def opened(mismatch):
-            if mismatch is not None and QMessageBox.question(
-                    self, "Camera dark does not match", f"{mismatch}\n\nOpen the review without dark subtraction "
-                    "(raw counts; white correction not available)?") != QMessageBox.Yes:
-                return
-            try:  # without the dark the frames were not all checked yet: report, do not fail silently
-                review = CameraReview(path, self, tolerance, Path(white) if white else None, dark, mismatch is None)
+                review = CameraReview(path, self, tolerance, Path(white) if white else None)
             except Exception as exc:
                 QMessageBox.critical(self, "Cannot review camera scan", str(exc))
                 return
             review.exec()
 
         # The hashing load runs off the GUI thread; the dialog opens once the run is known to be readable.
-        self._background(load, opened, "Cannot review camera scan")
+        self._background(lambda: load_camera_run(Path(path), tolerance), opened, "Cannot review camera scan")
 
     def _separate_dark(self, run: Path, without: str) -> tuple[bool, Path | None]:
         """For a run without its own camera dark, offer a separately recorded dark run.

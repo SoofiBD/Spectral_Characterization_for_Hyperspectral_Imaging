@@ -101,10 +101,9 @@ class CameraReview(QDialog):
     the drawing when zoomed out, so zooming in shows and selects single pixels."""
 
     def __init__(self, root: Path, parent=None, temperature_tolerance_c: float = 2.0,
-                 white_root: Path | None = None, dark_root: Path | None = None, use_dark: bool = True):
+                 white_root: Path | None = None, dark_root: Path | None = None):
         super().__init__(parent)
-        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c, Path(dark_root) if dark_root else None,
-                                      use_dark)
+        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c, Path(dark_root) if dark_root else None)
         self.root = self.run.root
         self.white, white_note = None, ""
         if white_root:
@@ -121,13 +120,8 @@ class CameraReview(QDialog):
         self.setWindowTitle(f"Camera scan review — {self.root.name}")
         self.resize(1180, 920)
         layout = QVBoxLayout(self)
-        dark = self.run.dark_source
-        notes = ["Dark-subtracted signal of stored RAW16 frames (run's own dark)." if dark["kind"] == "own" else
-                 f"Dark-subtracted signal using the separate dark run {Path(dark['session']).name}."
-                 if dark["kind"] == "separate run" else
-                 "Camera dark not used (operator choice; it does not match the frames): signals are RAW counts "
-                 "including the camera offset and dark current; white correction is not available."
-                 if dark.get("dark_skipped") else
+        notes = ["Dark-subtracted signal of stored RAW16 frames (each frame's matching camera dark)."
+                 if self.run.has_dark else
                  "No camera dark: signals are RAW counts including the camera offset and dark current; "
                  "white correction is not available."]
         m = self.run.manifest
@@ -182,9 +176,6 @@ class CameraReview(QDialog):
         self.image.setAutoDownsample(True)  # drawing only; the image holds every pixel
         self.image_plot.addItem(self.image)
         dh, dw = self.run.shape
-        # Display copy of the dark, converted once: float32 (a float64 mean dark would make a 72 MB
-        # temporary per frame shown); broadcast_to also accepts a scalar "no dark".
-        self.dark = np.broadcast_to(np.asarray(self.run.dark, dtype=np.float32), self.run.shape)
         # A dropped ROI is analysed in the background after a short pause; _request drops stale results.
         self._request = 0
         self._roi_timer = QTimer(self, singleShot=True, interval=150)
@@ -225,18 +216,23 @@ class CameraReview(QDialog):
         save_btn.clicked.connect(self.save)
         self.pixel_btn.clicked.connect(self.export_pixel_dialog)
         # One common display scale for all frames (display only; sampled every 32 px).
-        top = [np.percentile(np.asarray(f[::32, ::32], dtype=np.float32) - self.dark[::32, ::32], 99.5)
-               for f in self.run.frames]
+        top = [np.percentile(np.asarray(f[::32, ::32], dtype=np.float32) - self._dark(i)[::32, ::32], 99.5)
+               for i, f in enumerate(self.run.frames)]
         self.levels = (0.0, max(1.0, float(max(top))))
         self.rows: list[dict] = []
         self.show_frame(0)
         self.update_curves()
 
+    def _dark(self, index: int):
+        """Dark of one frame as float32 for display (0 when it has none); converted per frame shown, not up front."""
+        dark = self.run.darks[index]
+        return np.broadcast_to(np.float32(0), self.run.shape) if dark is None else np.asarray(dark, dtype=np.float32)
+
     def show_frame(self, index: int):
         if not 0 <= index < len(self.run.frames):
             return
         frame = np.asarray(self.run.frames[index], dtype=np.float32)
-        self.image.setImage(frame - self.dark, autoLevels=False, levels=self.levels)
+        self.image.setImage(frame - self._dark(index), autoLevels=False, levels=self.levels)
         p = self.run.points[index]
         cam = p["camera"]
         reported = p.get("reported_nm")
@@ -278,7 +274,7 @@ class CameraReview(QDialog):
             return None
         x, y = pixel
         # float: with repeat frames raw (and dark) are means of the repeats
-        raw, dark = float(self.run.frames[index][y, x]), float(self.dark[y, x])
+        raw, dark = float(self.run.frames[index][y, x]), float(self._dark(index)[y, x])
         saturated = self.run.max_intensity is not None and raw >= self.run.max_intensity
         text = (f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}: "
                 f"raw {raw:g}, dark {dark:g}, signal {raw - dark:g}" + ("  SATURATED" if saturated else ""))
