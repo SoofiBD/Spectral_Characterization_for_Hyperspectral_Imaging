@@ -16,7 +16,7 @@ data/
 reports/
 
 # Vendor SDK binaries: keep locally, not in git
-hsi/lamda_hsi/ASI_linux_mac_SDK_V1.41/lib/
+camera_daemon/ASI_linux_mac_SDK_V1.41/lib/
 
 # Editors / OS
 .cache/
@@ -52,4 +52,4 @@ GEMINI.md
 /.github/REPOSITORY_SETTINGS.md
 
 # Compiled SDK examples
-/hsi/lamda_hsi/ASI_linux_mac_SDK_V1.41/demo/bin/
+/camera_daemon/ASI_linux_mac_SDK_V1.41/demo/bin/

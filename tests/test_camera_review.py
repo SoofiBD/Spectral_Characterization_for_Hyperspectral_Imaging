@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 
 from acquisition.session import Session  # noqa: E402
 from analysis import roi_analysis as ra  # noqa: E402

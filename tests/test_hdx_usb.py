@@ -11,7 +11,7 @@ import usb.core
 import usb.util
 
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 
 from devices import hdx_usb as h  # noqa: E402
 

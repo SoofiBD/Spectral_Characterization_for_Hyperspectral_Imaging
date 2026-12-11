@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 
 import numpy as np
 import pandas as pd

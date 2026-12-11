@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 from PySide6.QtWidgets import QApplication, QMessageBox
 from gui.qt_bootstrap import prepare_qt
 import gui.characterization_panel as panel_module

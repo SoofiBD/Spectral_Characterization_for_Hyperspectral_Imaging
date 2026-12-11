@@ -5,7 +5,7 @@ import sys
 import tempfile
 import time
 BASE=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 from PySide6.QtWidgets import QApplication, QMessageBox, QFileDialog
 from gui.qt_bootstrap import prepare_qt
 from gui.main_window import MainWindow

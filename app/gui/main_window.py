@@ -263,7 +263,7 @@ class MainWindow(QMainWindow):
         guide = help_menu.addAction("Guide and Shortcuts", lambda: self.tabs.setCurrentIndex(GUIDE_INDEX))
         guide.setShortcut(QKeySequence.HelpContents)
         help_menu.addAction("Open Usage Manual (docs/USAGE.md)", lambda: QDesktopServices.openUrl(
-            QUrl.fromLocalFile(str(Path(__file__).resolve().parent.parent / "docs" / "USAGE.md"))))
+            QUrl.fromLocalFile(str(Path(__file__).resolve().parents[2] / "docs" / "USAGE.md"))))
 
     def _open_run(self):
         self.tabs.setCurrentWidget(self.char_panel)

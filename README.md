@@ -69,7 +69,7 @@ that adds 205 (forward) or 405 HDX exposures. Dark frames/exposures are addition
 
 For HDX USB on macOS, install libusb with `brew install libusb`. Linux USB/serial permissions and
 Windows backend setup are described in the [usage guide](docs/USAGE.md). To enable a physical camera,
-restore the matching ZWO SDK library under `hsi/lamda_hsi/ASI_linux_mac_SDK_V1.41/lib/` and build `asi_camd`
+restore the matching ZWO SDK library under `camera_daemon/ASI_linux_mac_SDK_V1.41/lib/` and build `asi_camd`
 as described in that guide. SDK libraries and local builds are excluded from Git.
 
 ## Data and exports

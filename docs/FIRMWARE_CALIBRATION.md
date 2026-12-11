@@ -35,7 +35,7 @@ within 0.2 nm, so backlash is negligible. The grating turns only **0.9882x** the
 distance: the firmware's steps-per-nm constant is **1.19 % too small**.
 
 Until the firmware is fixed, the Python program corrects this in software:
-`NM_SCALE = 0.9882` in `devices/monochromator.py`. Every GOTO/SET/RESET argument is divided by
+`NM_SCALE = 0.9882` in `app/devices/monochromator.py`. Every GOTO/SET/RESET argument is divided by
 it and every reported position is multiplied by it (panel buttons, the manual command box and
 scans). Simulation uses 1.0. Each scan manifest records the value under
 `devices.monochromator.nm_scale`.
@@ -79,7 +79,7 @@ scans). Simulation uses 1.0. Each scan manifest records the value under
      ```
      (use `arduino:avr:nano` or `arduino:avr:mega` for those boards.)
 
-5. **Remove the software correction.** In `devices/monochromator.py` set
+5. **Remove the software correction.** In `app/devices/monochromator.py` set
    ```python
    NM_SCALE = 1.0
    ```

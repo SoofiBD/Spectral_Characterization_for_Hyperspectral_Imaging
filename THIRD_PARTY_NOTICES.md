@@ -3,7 +3,7 @@
 ## ZWO ASI SDK
 
 The bundled SDK header, documentation and examples are from ZWO Company and retain their original
-[license notice](hsi/lamda_hsi/ASI_linux_mac_SDK_V1.41/license.txt).
+[license notice](camera_daemon/ASI_linux_mac_SDK_V1.41/license.txt).
 Vendor runtime libraries are excluded from version control and must be obtained separately for
 physical camera operation. No endorsement by the vendor is implied.
 
