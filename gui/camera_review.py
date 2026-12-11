@@ -274,7 +274,8 @@ class CameraReview(QDialog):
             return None
         x, y = pixel
         # float: with repeat frames raw (and dark) are means of the repeats
-        raw, dark = float(self.run.frames[index][y, x]), float(self._dark(index)[y, x])
+        dark_frame = self.run.darks[index]
+        raw, dark = float(self.run.frames[index][y, x]), 0.0 if dark_frame is None else float(dark_frame[y, x])
         saturated = self.run.max_intensity is not None and raw >= self.run.max_intensity
         text = (f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}: "
                 f"raw {raw:g}, dark {dark:g}, signal {raw - dark:g}" + ("  SATURATED" if saturated else ""))
