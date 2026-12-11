@@ -107,8 +107,8 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    RAW16 frame goes to `data/camera_frame_<timestamp>/` (`frame_0000.npy` + `manifest.json` with device
    identity, applied settings, UTC times, shape, dtype, size and SHA-256). **Take Dark…** (real camera: asks
    you to block all light first) records one frame the same way into `data/camera_dark_<timestamp>/`
-   with kind `camera_dark`; use it in **Review ROI…** for scans taken without a dark, with the same
-   settings. Disconnect removes the preview folder.
+   with kind `camera_dark`; Review and ENVI find it automatically when it sits in the same `data/`
+   folder and matches a frame (see Review ROI…). Disconnect removes the preview folder.
    If the camera process ends (USB unplugged, driver crash, abort), the tab releases it and asks to reconnect.
 2. **Monochromator tab:** pick the COM port and click Connect. From here you can send GOTO, HOME,
    RESET, SET, POS and STATUS, type manual commands, and see the command history and the timestamped
@@ -145,6 +145,12 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    * **Measure background (dark) first** asks once (real hardware) to block the light, then takes one
      camera dark frame and, only if the HDX is selected, the HDX dark exposures. They are separate
      references (`camera_dark`, `hdx_dark`); no HDX dark is requested or recorded without the HDX.
+   * **Temperature settle wait:** if the camera cooler is on (real camera), the scan first waits until the
+     sensor temperature is stable, before the dark and the first point. It reads the temperature every 5 s
+     and is stable when all readings of the last 60 s lie within 0.3 °C, so the wait is at least 60 s. The
+     status line shows the current and target temperature. After 20 min without stability the scan fails;
+     Abort works during the wait. The result is stored as `temperature_settle` in `manifest.json`. With the
+     cooler off or in simulation there is no wait.
    * Each scan creates `data/run_<timestamp>/` for raw data only. The derived results are saved next
      to it as `data/run_<timestamp>_summary.csv` (CSV export refuses run folders);
      `dark.npz` and one numbered `.npz` per scan point preserve the full HDX wavelength axis
@@ -154,18 +160,25 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      timestamps and the SHA-256 of every raw file. Every HDX exposure is written and recorded immediately, followed by the per-point aggregate
      and camera frame. Completed and partial points survive interruption; raw paths cannot be overwritten.
    * **ENVI Cube** writes `data/run_<timestamp>_envi_<stamp>/cube.hdr|raw|json` (a new folder per export; float32 BSQ,
-     forward points, camera dark subtracted) from the verified raw frames. For a run without its own
-     dark it offers a separate **Take Dark…** run (same checks as in the review) or raw counts.
+     forward points, camera dark subtracted) from the verified raw frames. Each band uses its own
+     matching dark (same rules as the review, below). If a band has no matching dark while dark candidates
+     exist, the export is refused and lists those bands; with no dark at all it writes raw counts.
      `cube.hdr` (cube version 5, with `camera frames per point`) also lists band names, reported wavelengths, units, direction, dark
-     source (own / separate run / none), dark/white status, camera model,
+     source per band (`dark source = {...}`; `cube.json` `bands[i]["dark"]`), dark/white status, camera model,
      serial, SDK, exposure, gain, offset, binning, ROI, ADC bit depth, RAW16 saturation level and the
      manifest SHA-256, all copied from the verified manifest; `cube.json` keeps the full records.
      `analysis.cube_export.read_envi_header` reads it back.
    * **Review ROI…** picks a run from a table of `data/` (status, kind, channels, range,
-     camera dark; Browse… for other folders) and opens a read-only review. A run without its own camera
-     dark can use a separate dark run (Camera tab → **Take Dark…**: same camera, settings and exposure,
-     temperature within ΔT) or be shown as raw counts without dark subtraction; white correction needs
-     darks for both runs. The review shows all frames on one common display scale at full resolution
+     camera dark; Browse… for other folders) and opens a read-only review without prompts. Each frame
+     gets its own dark: the run's own `camera_dark`, else a verified `camera_dark` run in the same `data/`
+     folder. A dark matches when camera, settings, exposure, shape and temperature (within ΔT) agree; the
+     nearest temperature wins, the run's own dark on a tie. Each frame label names its dark or says
+     `NO MATCHING DARK (raw counts)`. Such frames are NaN and flagged `no_matching_dark` in the ROI/pixel
+     results and are left out of the curves. To rescue a run without a usable dark, take a dark later:
+     Camera tab → **Take Dark…** with the same settings and exposure, at the scan temperature (see
+     `temperature_settle.end_c` in the manifest), and keep the folder in `data/`. It is found
+     automatically. A dark folder that cannot be used is skipped; an explicitly chosen dark that cannot be
+     used raises an error. White correction needs darks for both runs. The review shows all frames on one common display scale at full resolution
      (zoom with the mouse wheel to see single pixels), two regions A/B (in pixels of the stored frame), their
      dark-subtracted means ± standard error and A/B versus set wavelength for forward and backward
      points. Saturated pixels inside a region, a denominator below 3 standard errors and an unknown
@@ -202,7 +215,8 @@ error kept in `error`. Points already recorded are kept.
 (`running` while a scan is in progress; a `running` manifest that is left behind means the run was
 interrupted), `sample` and `note` (may be empty; absent in older runs), parameters (including `camera_frames`), device identity (port, HDX model/serial, camera model/serial/SDK),
 applied camera settings (exposure, gain, offset, bin, ROI, format, temperature), references
-(`hdx_dark`, `camera_dark` with their settings) and one entry per point (target/reported
+(`hdx_dark`, `camera_dark` with their settings), `temperature_settle` (`start_c`, `end_c`, `target_c`,
+`duration_s`; only when the cooler was on and the scan waited for a stable temperature) and one entry per point (target/reported
 wavelength, UTC times, file names, sizes, SHA-256). With several camera frames per point, `points[i].camera`
 and `references.camera_dark` hold the first frame's record plus a `frames` list of every repeat; with one
 frame the shape is unchanged. A frame record carries its own `settings` only when they differ from

@@ -69,12 +69,17 @@ The camera dark uses the actual ROI/exposure/gain/offset/bin/format. Export reje
 settings, array shape, exposure or temperature difference above the selected limit. The default
 2 °C tolerance is an editable software policy, not a validated sensor noise specification.
 If temperature telemetry is unavailable for either frame, temperature matching cannot be checked;
-null telemetry remains in the manifest. Cooling control/stability is not automated.
-A camera dark is optional during a scan. A separately recorded dark (Camera tab → Take Dark) is used
-in the ROI review and the ENVI export only for a run without its own dark, and only when camera identity, settings,
-exposure and frame shape match and the temperature difference is within the limit. Without any dark
-the review and the ENVI cube hold raw counts (camera offset and dark current included; `dark source =
-none` in the header) and white correction is refused.
+null telemetry remains in the manifest. With the cooler on, a scan waits before the dark and first point
+until all sensor readings of the last 60 s are within 0.3 °C (20 min timeout fails the scan; result in
+`temperature_settle`). These thresholds are software policy, not validated.
+A camera dark is optional during a scan. The ROI review and the ENVI export choose a dark per frame
+(per band) among the run's own dark and verified `camera_dark` runs in the same `data/` folder (for example
+Camera tab → Take Dark recorded later). A dark is used only when camera identity, settings, exposure and
+frame shape match and the temperature difference is within the limit; the nearest temperature wins.
+Frames without a matching dark stay raw counts in the review (flagged `no_matching_dark`, omitted from
+curves). The ENVI export is refused if any band lacks a matching dark while dark candidates exist; with no
+dark at all it holds raw counts (camera offset and dark current included; `dark source = none` in the
+header). White correction is refused without darks.
 
 For camera white correction, acquire a separate scan with **This scan measures a white reference**
 selected, dark measurement enabled, and a uniform white standard in the same measurement geometry.

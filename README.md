@@ -71,7 +71,9 @@ as described in that guide. SDK libraries and local builds are excluded from Git
 ## Data and exports
 
 Measurements are written under `data/`, including a `manifest.json`, full wavelength axes,
-individual raw exposures and applicable reference files. Derived reports are written under `reports/`.
+individual raw exposures and applicable reference files. With the camera cooler on, the manifest also
+holds `temperature_settle` (`start_c`, `end_c`, `target_c`, `duration_s`) from the wait before the dark.
+Review and ENVI pick a matching camera dark per frame. Derived reports are written under `reports/`.
 Finished runs can be packed losslessly into one HDF5 file (`python -m acquisition.archive <run>`);
 analysis reads archived and unarchived runs alike. See [validation](docs/VALIDATION.md#archiving-finished-runs-lossless).
 These directories are local and excluded from version control. No private measurement data is required
