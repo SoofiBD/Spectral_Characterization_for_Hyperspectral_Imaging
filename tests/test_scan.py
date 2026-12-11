@@ -78,7 +78,7 @@ def test_single_point_end_to_end():
     h = read_envi_header(hdr)
     cam, settings = manifest["devices"]["camera"], manifest["camera_settings"]
     assert (h["samples"], h["lines"], h["bands"], h["data type"], h["interleave"]) == ("64", "32", "1", "4", "bsq")
-    assert h["cube version"] == "5" and h["units"] == "counts" and h["dark subtracted"] == "true"
+    assert h["cube version"] == "6" and h["units"] == "counts" and h["dark subtracted"] == "true"
     assert h["dark source"] == ["own"]
     assert h["wavelength"] == ["500"] and h["band names"] == ["forward 500 nm"] and h["reported wavelength"] == ["500"]
     assert h["sensor type"] == cam["model"] and h["camera serial"] == cam["serial"] == "SIM0000"
@@ -87,7 +87,7 @@ def test_single_point_end_to_end():
     assert [int(v) for v in h["camera roi"]] == settings["roi"] and h["camera format"] == "RAW16"
     assert int(h["adc bit depth"]) == cam["bit_depth"] and int(h["raw16 saturation"]) == cam["max_intensity"]
     info = json.loads((tmp / "cube" / "cube.json").read_text())
-    assert info["cube_version"] == "5" and h["manifest sha256"] == info["manifest_sha256"]
+    assert info["cube_version"] == "6" and h["manifest sha256"] == info["manifest_sha256"]
     assert info["camera"] == cam
     from analysis.cube_export import _text
     assert _text("run {a}\nb") == "run (a) b"  # braces/newlines would break the header syntax
@@ -1030,6 +1030,50 @@ def test_settle_skipped_cooler_off():
     _, go = settle(cam)
     assert go() is None and cam.calls == 0
     print("settle skipped OK")
+
+
+def test_settle_no_target():
+    cam = StubCooledCamera([1])
+    cam.settings["controls"]["target_temp_c"] = {"value": None}
+    _, go = settle(cam)
+    try:
+        go()
+        raise AssertionError("must refuse")
+    except RuntimeError as e:
+        assert "no target temperature" in str(e), e
+    assert cam.calls == 0
+    print("settle no target OK")
+
+
+def test_settle_unreadable_temperature():
+    _, go = settle(StubCooledCamera([5, None]))
+    try:
+        go()
+        raise AssertionError("must refuse")
+    except RuntimeError as e:
+        assert "unreadable" in str(e), e
+    print("settle unreadable OK")
+
+
+def test_run_refreshes_camera_settings_after_settle():
+    tmp = Path(tempfile.mkdtemp())
+    coord, cam, _, points = run(tmp, use_camera=True, measure_dark=False)
+
+    before = []
+
+    def fake_settle():
+        before.append(dict(coord.session.manifest["camera_settings"]))
+        cam.settings["temperature_c"] = 3.5  # what the COOLER replies merge into camera.settings
+        return {"start_c": 8, "end_c": 3.5, "target_c": 0, "duration_s": 61.0}
+    coord._settle_temperature = fake_settle
+    session = coord.run()
+    cam.close()
+    m = session.manifest
+    assert m["temperature_settle"]["end_c"] == 3.5
+    assert m["camera_settings"]["temperature_c"] == 3.5 and before[0]["temperature_c"] != 3.5
+    for pt in m["points"]:
+        assert "settings" not in pt["camera"], pt["camera"].keys()
+    print("run refreshes camera settings after settle OK")
 
 
 if __name__ == "__main__":

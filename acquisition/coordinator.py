@@ -201,6 +201,7 @@ class ScanCoordinator:
                 c["exposure_us"], c["gain"], c["offset"], c["bin"], tuple(c.get("roi", (0, 0, 0, 0))))
         if (settle := self._settle_temperature()) is not None:
             s.manifest["temperature_settle"] = settle
+            s.manifest["camera_settings"] = dict(self.camera.settings)  # COOLER replies updated temperature_c
             s.checkpoint()
         if self.hdx is not None:  # HDX dark state; the camera dark is recorded as references.camera_dark
             s.manifest["parameters"]["dark"] = ("measured before scan" if p["measure_dark"] else
@@ -234,10 +235,14 @@ class ScanCoordinator:
         if (controls.get("cooler_on") or {}).get("value") != 1:
             return None
         target = (controls.get("target_temp_c") or {}).get("value")
+        if target is None:
+            raise RuntimeError("Cooler is on but the camera reports no target temperature")
         t0, readings = clock(), []
         while True:
             self._check_abort()
             t = cam.set_cooler(True, target)["temperature_c"]
+            if t is None:
+                raise RuntimeError("Sensor temperature unreadable while waiting for the cooler")
             now = clock()
             readings.append((now, t))
             self._set(State.PREPARING, f"waiting for sensor temperature: {t:.1f} °C (target {target} °C)")
