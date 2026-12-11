@@ -8,7 +8,7 @@ from acquisition.archive import load_raw
 from acquisition.session import camera_frames, load_verified, utc_now
 from analysis.references import check_camera_frame, check_temperature, check_white_pair, dark_candidates, point_dark
 
-CUBE_VERSION = "5"  # 3: band names, camera identity/settings; 4: dark source; 5: camera frames per point (mean)
+CUBE_VERSION = "6"  # 6: per-band dark source list; 3: band names, camera identity/settings; 4: dark source; 5: camera frames per point (mean)
 
 
 def _text(value) -> str:
