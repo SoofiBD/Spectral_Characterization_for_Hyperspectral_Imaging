@@ -147,7 +147,10 @@ class CameraReview(QDialog):
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(0, len(self.run.points) - 1)
         self.mode = QComboBox()
-        self.mode.addItem("Dark-subtracted counts" if self.run.has_dark else "Raw counts (no dark)", "counts")
+        self.n_unmatched = sum(self._unmatched(i) for i in range(len(self.run.points)))
+        self.mode.addItem(("Counts (dark-subtracted where matched; "
+                           f"{self.n_unmatched} frames without a matching dark flagged, no value)" if self.n_unmatched
+                           else "Dark-subtracted counts") if self.run.has_dark else "Raw counts (no dark)", "counts")
         if self.white is not None:
             self.mode.addItem("White-corrected (relative reflectance)", "white")
         load_btn, preset_btn, save_btn = (QPushButton(t) for t in
@@ -368,7 +371,8 @@ class CameraReview(QDialog):
         a, b = ("a_reflectance", "b_reflectance") if white else ("a_mean", "b_mean")
         r = "reflectance_ratio_a_b" if white else "ratio_a_b"
         self.signal_plot.setLabel("left", "Relative reflectance" if white else
-                                "Counts/px" if self.run.has_dark else "Raw counts/px (no dark)")
+                                ("Counts/px (dark-subtracted; unmatched frames omitted)" if self.n_unmatched else "Counts/px")
+                                if self.run.has_dark else "Raw counts/px (no dark)")
         self.ratio_plot.setLabel("left", "A / B" + (" (white-corrected)" if white else ""))
         for direction, symbol in (("forward", "o"), ("backward", "t")):
             subset = sorted((x for x in self.rows if x["direction"] == direction), key=lambda x: x["target_nm"])

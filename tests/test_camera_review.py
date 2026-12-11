@@ -501,6 +501,9 @@ class ReviewDialogTests(unittest.TestCase):
         AnalysisTests.mutated(root, m)
         dialog = CameraReview(root)
         self.assertIn("2 without a matching dark", dialog.info.text())
+        self.assertIn("2 frames without a matching dark", dialog.mode.itemText(0))
+        self.assertTrue(all(math.isnan(r["a_mean"]) for r in dialog.rows[3:]))  # raw values never reach the plot
+        self.assertTrue(all(math.isfinite(r["a_mean"]) for r in dialog.rows[:3]))
         dialog.show_frame(0)
         self.assertIn("dark: own", dialog.frame_lbl.text())
         scale = dialog.levels[1]
