@@ -18,6 +18,7 @@ sys.path.insert(0, str(BASE))
 
 from acquisition.session import Session  # noqa: E402
 from analysis import roi_analysis as ra  # noqa: E402
+from analysis import references as refs  # noqa: E402
 
 SETTINGS = {"exposure_us": 1000, "gain": 10, "offset": 5, "bin": 1, "roi": [0, 0, 16, 8], "format": "RAW16",
             "temperature_c": 20.0}
@@ -308,6 +309,75 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual((runs["run_a"]["camera_points"], runs["run_a"]["range_nm"]), (5, (500.0, 600.0)))
         self.assertEqual(runs["run_white"]["kind"], "white")
         self.assertTrue(runs["broken"]["error"])
+
+
+class DarkMatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="dark-match-"))
+        self.frames = {("forward", 500.0): two_level(400, 200)}
+
+    def run_in_folder(self, name="runs", **kw):
+        """A sample run in its own folder (the folder scan must not see other tests' runs)."""
+        folder = self.tmp / name
+        root = make_run(folder / "sample", self.frames, **kw)
+        return folder, root
+
+    def match(self, root, temperature, tolerance=2.0, dark_root=None):
+        m = json.loads((root / "manifest.json").read_text())
+        rec = {**m["points"][0]["camera"], "temperature_c": temperature}
+        cands = refs.dark_candidates(root, m, dark_root)
+        return refs.match_dark(rec, m, (8, 16), cands, tolerance), cands
+
+    def test_own_dark_preferred_on_tie(self):
+        folder, root = self.run_in_folder()
+        make_dark_run(folder / "dark_a", temperature=20.0)
+        found, cands = self.match(root, 20.0)
+        self.assertEqual(len(cands), 2)
+        self.assertEqual(found.source["kind"], "own")
+        self.assertEqual(found.source["temperature_c"], 20.0)
+
+    def test_nearest_temperature_wins(self):
+        folder, root = self.run_in_folder(dark_temperature=10.0)
+        make_dark_run(folder / "dark_0", temperature=0.0)
+        make_dark_run(folder / "dark_5", temperature=5.0)
+        found, _ = self.match(root, 0.4)
+        self.assertEqual(found.source["kind"], "separate run")
+        self.assertEqual(found.source["temperature_c"], 0)
+        self.assertEqual(float(found.dark[0, 0]), 100.0)
+
+    def test_no_match_returns_none(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "dark_0", temperature=0.0)
+        make_dark_run(folder / "dark_10", temperature=10.3)
+        found, cands = self.match(root, 6.0)
+        self.assertEqual(len(cands), 2)
+        self.assertIsNone(found)
+
+    def test_explicit_dark_root_alongside_own_dark(self):
+        folder, root = self.run_in_folder(dark_temperature=10.0)
+        elsewhere = make_dark_run(self.tmp / "elsewhere" / "d", temperature=0.0)
+        found, _ = self.match(root, 0.0, dark_root=elsewhere)
+        self.assertEqual(found.source["session"], str(elsewhere.resolve()))
+
+    def test_candidates_skip_foreign_darks(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "d_serial", serial="S2")
+        make_dark_run(folder / "d_gain", gain=11)
+        make_dark_run(folder / "d_exp", exposure_us=2000)
+        found, cands = self.match(root, 20.0)
+        self.assertEqual(cands, [])
+        self.assertIsNone(found)
+
+    def test_candidates_skip_broken_runs(self):
+        folder, root = self.run_in_folder(dark=False)
+        (folder / "junk").mkdir()
+        (folder / "junk" / "manifest.json").write_text('{"')
+        bad = make_dark_run(folder / "d_bad")
+        np.save(bad / "frame_0000.npy", np.zeros((8, 16), dtype="<u2"))
+        make_dark_run(folder / "d_good", temperature=3.0)
+        _, cands = self.match(root, 3.0)
+        self.assertEqual([c.source["temperature_c"] for c in cands], [3.0])
+        self.assertTrue(cands[0].source["session"].endswith("d_good"))
 
 
 class ReviewDialogTests(unittest.TestCase):

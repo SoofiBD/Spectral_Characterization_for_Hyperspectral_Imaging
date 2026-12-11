@@ -6,6 +6,7 @@ same settings). Raw files are only read.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -88,10 +89,8 @@ def mean_dark(root: Path, ref: dict) -> np.ndarray:
     return total / len(recs)
 
 
-def separate_dark(dark_root: Path, manifest: dict) -> tuple[np.ndarray, dict, dict]:
-    """(dark array, record, source) from a separately recorded camera dark (Camera tab, Take Dark).
-    It must come from the same camera with the same settings; exposure, shape and temperature are
-    checked against every frame by the caller."""
+def _separate_dark_ref(dark_root: Path, manifest: dict) -> tuple[dict, dict]:
+    """(record, source) of a separately recorded camera dark, without reading its array."""
     dark_root = Path(dark_root).resolve()
     dm, dp, problems = load_verified(dark_root)
     if problems or dm["status"] != "complete" or dm.get("parameters", {}).get("kind") != "camera_dark" or len(dp) != 1:
@@ -104,7 +103,84 @@ def separate_dark(dark_root: Path, manifest: dict) -> tuple[np.ndarray, dict, di
         raise ValueError("Dark run settings (exposure, gain, offset, bin, ROI) do not match this run")
     source = {"kind": "separate run", "session": str(dark_root), "manifest": file_record(dark_root, MANIFEST),
               "reference": record}
-    return mean_dark(dark_root, record), record, source
+    return record, source
+
+
+def separate_dark(dark_root: Path, manifest: dict) -> tuple[np.ndarray, dict, dict]:
+    """(dark array, record, source) from a separately recorded camera dark (Camera tab, Take Dark).
+    It must come from the same camera with the same settings; exposure, shape and temperature are
+    checked against every frame by the caller."""
+    record, source = _separate_dark_ref(dark_root, manifest)
+    return mean_dark(Path(source["session"]), record), record, source
+
+
+@dataclass
+class DarkCandidate:
+    """A dark that fits the run's camera and settings; `dark` is read on the first match."""
+    dark: np.ndarray | None
+    ref: dict
+    source: dict
+    root: Path
+
+    def load(self) -> np.ndarray:
+        if self.dark is None:
+            self.dark = mean_dark(self.root, self.ref)
+        return self.dark
+
+
+def dark_candidates(root: Path, manifest: dict, dark_root: Path | None = None) -> list[DarkCandidate]:
+    """The run's own camera_dark, then every usable camera_dark run next to the run, then `dark_root`.
+    A bad own dark raises; unusable folder darks are skipped."""
+    root = Path(root).resolve()
+    found: list[DarkCandidate] = []
+    own = manifest.get("references", {}).get("camera_dark")
+    if own:
+        if settings_key(own.get("settings", manifest["camera_settings"])) != settings_key(manifest["camera_settings"]):
+            raise ValueError("Camera dark settings do not match the session")
+        found.append(DarkCandidate(None, own, {"kind": "own", "reference": own,
+                                               "temperature_c": own.get("temperature_c")}, root))
+    folders = [p for p in sorted(root.parent.iterdir()) if p.is_dir() and p.resolve() != root]
+    if dark_root is not None:
+        folders.append(Path(dark_root))
+    seen: set[Path] = set()
+    for folder in folders:
+        folder = folder.resolve()
+        if folder in seen or folder == root:
+            continue
+        seen.add(folder)
+        try:
+            ref, source = _separate_dark_ref(folder, manifest)
+        except Exception:  # any unreadable or foreign run is simply not a candidate
+            continue
+        found.append(DarkCandidate(None, ref, {**source, "temperature_c": ref.get("temperature_c")}, folder))
+    return found
+
+
+def match_dark(rec: dict, manifest: dict, shape, candidates: list[DarkCandidate],
+               tolerance: float) -> DarkCandidate | None:
+    """The candidate with the nearest temperature among those whose settings, exposure, shape and
+    temperature (± tolerance) fit this frame; the earlier candidate wins a tie. None if none fits."""
+    frame_settings = settings_key(rec.get("settings", manifest["camera_settings"]))
+    best, best_gap = None, None
+    for cand in candidates:
+        ref = cand.ref
+        if settings_key(ref.get("settings", manifest["camera_settings"])) != frame_settings:
+            continue
+        try:
+            if ref.get("shape") is None:
+                cand.load()
+            check_dark("frame", rec["exposure_us"], ref["exposure_us"], shape,
+                       ref["shape"] if ref.get("shape") is not None else cand.dark.shape)
+            check_temperature(ref.get("temperature_c"), rec.get("temperature_c"), tolerance)
+        except ValueError:  # includes TemperatureMismatch
+            continue
+        a, b = ref.get("temperature_c"), rec.get("temperature_c")
+        gap = abs(a - b) if a is not None and b is not None else float("inf")  # unknown ranks last
+        if best is None or gap < best_gap:
+            best, best_gap = cand, gap
+    if best is not None:
+        best.load()
+    return best
 
 
 def session_dark(root: Path, manifest: dict, dark_root: Path | None = None):
