@@ -77,20 +77,26 @@ class CameraRun:
         return {"shape": list(self.shape), **{k: settings.get(k) for k in GEOMETRY_KEYS}}
 
 
-def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root: Path | None = None) -> CameraRun:
+def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root: Path | None = None,
+                    use_dark: bool = True) -> CameraRun:
     """Verified camera points of a run plus its dark; refuses any dark that does not match.
     The dark is the run's own camera_dark, else a separately recorded dark run (dark_root), else
-    none: then signals are raw counts (dark_source kind "none") and white correction is refused."""
+    none: then signals are raw counts (dark_source kind "none") and white correction is refused.
+    use_dark=False skips every dark (e.g. one at another temperature) and gives that raw-count view."""
     if not math.isfinite(temperature_tolerance_c) or temperature_tolerance_c < 0:
         raise ValueError("Invalid reference temperature tolerance")
     root = Path(root).resolve()
     manifest, verified, problems = load_verified(root)
     if any(p.startswith("reference camera_dark:") for p in problems):
         raise ValueError("Camera dark failed verification (missing or checksum mismatch)")
-    points = [p for p in verified if "camera" in p]
+    points = [p for p in verified if "camera" in p and p.get("target_nm") is not None]
     if not points:
-        raise ValueError("No verified camera frames in this run; check the manifest and recovery warnings")
-    dark, ref, source = session_dark(root, manifest, dark_root)  # same rules as the ENVI export
+        raise ValueError("No verified camera frames at a scan wavelength in this run (Camera-tab recordings "
+                         "and darks have none); check the manifest and recovery warnings")
+    if use_dark:
+        dark, ref, source = session_dark(root, manifest, dark_root)  # same rules as the ENVI export
+    else:
+        dark, ref, source = None, None, {"kind": "none", "dark_skipped": True}
     frames = []
     for point in points:
         label = f"frame {point['index']} ({point['target_nm']:g} nm {point['direction']})"
@@ -207,7 +213,8 @@ def analyze(run: CameraRun, boxes, white: CameraRun | None = None) -> list[dict]
                 raise ValueError(f"White reference has no {point['direction']} frame at {point['target_nm']:g} nm")
             wpoint, wframe = match
             check_temperature(wpoint["camera"].get("temperature_c"), point["camera"].get("temperature_c"),
-                              run.temperature_tolerance_c)
+                              run.temperature_tolerance_c,
+                              f"{point['direction']} frame at {point['target_nm']:g} nm", "white reference")
             values = {}
             for name, box, stats in (("a", a_box, sa), ("b", b_box, sb)):
                 ws = region_stats(wframe, white.dark, box, white.max_intensity)
@@ -423,7 +430,7 @@ def list_runs(data_dir: Path) -> list[dict]:
             m = json.loads(manifest_path.read_text())
             points = m.get("points", [])
             camera = [p for p in points if "camera" in p]
-            nms = [p["target_nm"] for p in points]
+            nms = [p["target_nm"] for p in points if p.get("target_nm") is not None]  # Camera-tab frames: none
             out.append({"path": path, "name": path.name, "created_utc": m.get("created_utc"),
                         "status": m.get("status"), "kind": m.get("parameters", {}).get("kind", "sample"),
                         "channels": m.get("channels", []), "points": len(points), "camera_points": len(camera),

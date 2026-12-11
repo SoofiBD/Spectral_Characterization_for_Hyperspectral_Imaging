@@ -22,11 +22,17 @@ def settings_key(value: dict) -> dict:
     return {key: value[key] for key in SETTING_KEYS}
 
 
-def check_temperature(a, b, tolerance):
+class TemperatureMismatch(ValueError):
+    """A reference (dark or white) was recorded at another sensor temperature than the frame."""
+
+
+def check_temperature(a, b, tolerance, label: str = "Camera frame", reference: str = "reference"):
     """Refuse a reference whose recorded temperature differs from the frame's (unknown: accepted)."""
     if a is not None and b is not None:
         if not np.isfinite(a) or not np.isfinite(b) or abs(a - b) > tolerance:
-            raise ValueError("Reference temperature does not match frame; retake reference")
+            raise TemperatureMismatch(f"{label}: {reference} temperature {a:g} °C does not match frame {b:g} °C "
+                             f"(tolerance ±{tolerance:g} °C); retake the {reference} at the scan temperature "
+                             "or raise the temperature tolerance")
 
 
 def check_dark(label: str, exposure, dark_exposure, shape, dark_shape):
@@ -47,7 +53,8 @@ def check_camera_frame(rec: dict, manifest: dict, shape, dark=None, dark_ref=Non
         raise ValueError(f"{label}: exposure does not match the session")
     if dark is not None:
         check_dark(label, rec["exposure_us"], dark_ref["exposure_us"], shape, dark.shape)
-        check_temperature(dark_ref.get("temperature_c"), rec.get("temperature_c"), temperature_tolerance_c)
+        check_temperature(dark_ref.get("temperature_c"), rec.get("temperature_c"), temperature_tolerance_c,
+                          label, "dark")
 
 
 def check_white_pair(sample: dict, white: dict, white_problems, device: str = "camera"):

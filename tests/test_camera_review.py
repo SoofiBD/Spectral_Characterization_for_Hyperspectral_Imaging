@@ -143,6 +143,10 @@ class AnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "temperature"):
             ra.load_camera_run(hot)
         self.assertEqual(len(ra.load_camera_run(hot, temperature_tolerance_c=6).points), 5)
+        raw = ra.load_camera_run(hot, use_dark=False)  # operator skips the mismatched dark: raw counts
+        self.assertFalse(raw.has_dark)
+        self.assertTrue(raw.dark_source["dark_skipped"])
+        self.assertEqual(float(raw.dark[0, 0]), 0.0)
         tampered = make_run(self.tmp / "tampered", self.frames)
         np.save(tampered / "camera_dark.npy", np.zeros((8, 16), dtype="<u2"))
         with self.assertRaisesRegex(ValueError, "dark failed verification"):
@@ -295,8 +299,12 @@ class AnalysisTests(unittest.TestCase):
         (self.tmp / "data" / "not_a_run").mkdir()
         (self.tmp / "data" / "broken").mkdir()
         (self.tmp / "data" / "broken" / "manifest.json").write_text("{")
+        (self.tmp / "data" / "camera_dark").mkdir()  # Camera-tab frame: no wavelength (picker crashed on it)
+        (self.tmp / "data" / "camera_dark" / "manifest.json").write_text(json.dumps(
+            {"points": [{"index": 0, "direction": "stationary", "target_nm": None, "camera": {}}]}))
         runs = {r["name"]: r for r in ra.list_runs(self.tmp / "data")}
-        self.assertEqual(set(runs), {"run_a", "run_white", "broken"})
+        self.assertEqual(set(runs), {"run_a", "run_white", "broken", "camera_dark"})
+        self.assertEqual((runs["camera_dark"]["camera_points"], runs["camera_dark"]["range_nm"]), (1, None))
         self.assertEqual((runs["run_a"]["camera_points"], runs["run_a"]["range_nm"]), (5, (500.0, 600.0)))
         self.assertEqual(runs["run_white"]["kind"], "white")
         self.assertTrue(runs["broken"]["error"])

@@ -101,9 +101,10 @@ class CameraReview(QDialog):
     the drawing when zoomed out, so zooming in shows and selects single pixels."""
 
     def __init__(self, root: Path, parent=None, temperature_tolerance_c: float = 2.0,
-                 white_root: Path | None = None, dark_root: Path | None = None):
+                 white_root: Path | None = None, dark_root: Path | None = None, use_dark: bool = True):
         super().__init__(parent)
-        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c, Path(dark_root) if dark_root else None)
+        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c, Path(dark_root) if dark_root else None,
+                                      use_dark)
         self.root = self.run.root
         self.white, white_note = None, ""
         if white_root:
@@ -124,6 +125,9 @@ class CameraReview(QDialog):
         notes = ["Dark-subtracted signal of stored RAW16 frames (run's own dark)." if dark["kind"] == "own" else
                  f"Dark-subtracted signal using the separate dark run {Path(dark['session']).name}."
                  if dark["kind"] == "separate run" else
+                 "Camera dark not used (operator choice; it does not match the frames): signals are RAW counts "
+                 "including the camera offset and dark current; white correction is not available."
+                 if dark.get("dark_skipped") else
                  "No camera dark: signals are RAW counts including the camera offset and dark current; "
                  "white correction is not available."]
         m = self.run.manifest

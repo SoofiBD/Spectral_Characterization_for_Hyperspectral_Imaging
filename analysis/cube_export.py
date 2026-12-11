@@ -117,7 +117,8 @@ def export_envi(session_dir: Path, out_dir: Path, direction: str = "forward",
                     if flat.shape != band.shape:
                         raise ValueError("White reference shape does not match sample")
                     check_temperature(ref["camera"].get("temperature_c"), pt["camera"].get("temperature_c"),
-                                      temperature_tolerance_c)
+                                      temperature_tolerance_c, f"Frame at {pt['target_nm']:g} nm",
+                                      "white reference")
                     valid = np.isfinite(flat) & (flat > 0)
                     invalid += int(np.count_nonzero(~valid))
                     band = np.divide(band, flat, out=np.full_like(band, np.nan), where=valid)
