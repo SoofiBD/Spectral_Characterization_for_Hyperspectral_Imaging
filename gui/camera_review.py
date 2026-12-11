@@ -101,9 +101,9 @@ class CameraReview(QDialog):
     the drawing when zoomed out, so zooming in shows and selects single pixels."""
 
     def __init__(self, root: Path, parent=None, temperature_tolerance_c: float = 2.0,
-                 white_root: Path | None = None, dark_root: Path | None = None):
+                 white_root: Path | None = None):
         super().__init__(parent)
-        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c, Path(dark_root) if dark_root else None)
+        self.run = ra.load_camera_run(Path(root), temperature_tolerance_c)
         self.root = self.run.root
         self.white, white_note = None, ""
         if white_root:
@@ -120,8 +120,7 @@ class CameraReview(QDialog):
         self.setWindowTitle(f"Camera scan review — {self.root.name}")
         self.resize(1180, 920)
         layout = QVBoxLayout(self)
-        notes = ["Dark-subtracted signal of stored RAW16 frames (each frame's matching camera dark)."
-                 if self.run.has_dark else
+        notes = [self._dark_summary() if self.run.has_dark else
                  "No camera dark: signals are RAW counts including the camera offset and dark current; "
                  "white correction is not available."]
         m = self.run.manifest
@@ -215,13 +214,31 @@ class CameraReview(QDialog):
         preset_btn.clicked.connect(self.save_preset)
         save_btn.clicked.connect(self.save)
         self.pixel_btn.clicked.connect(self.export_pixel_dialog)
-        # One common display scale for all frames (display only; sampled every 32 px).
-        top = [np.percentile(np.asarray(f[::32, ::32], dtype=np.float32) - self._dark(i)[::32, ::32], 99.5)
-               for i, f in enumerate(self.run.frames)]
-        self.levels = (0.0, max(1.0, float(max(top))))
+        # One common display scale from the matched frames (display only; sampled every 32 px). Unmatched raw
+        # frames would blow it up: show_frame gives them their own level.
+        top = [self._level(i, sample=True) for i in range(len(self.run.frames)) if not self._unmatched(i)]
+        self.levels = (0.0, max(1.0, max(top, default=0.0)))
         self.rows: list[dict] = []
         self.show_frame(0)
         self.update_curves()
+
+    def _dark_summary(self) -> str:
+        labels = [self.run.dark_label(i) for i in range(len(self.run.points))]
+        used = ", ".join(f"{n} {k}" for k, n in sorted((k, labels.count(k)) for k in set(labels) - {"none"}))
+        return f"Dark per frame: {used or 'none'}" + (
+            f", {labels.count('none')} without a matching dark (flagged)" if "none" in labels else "")
+
+    def _unmatched(self, index: int) -> bool:
+        return self.run.has_dark and self.run.darks[index] is None
+
+    def _level(self, index: int, sample: bool = False) -> float:
+        """99.5 % display level of one frame minus its dark; sample=True reads every 32nd pixel only."""
+        step = slice(None, None, 32) if sample else slice(None)
+        dark = self.run.darks[index]
+        signal = np.asarray(self.run.frames[index][step, step], dtype=np.float32)
+        if dark is not None:
+            signal = signal - np.asarray(dark[step, step], dtype=np.float32)
+        return float(np.percentile(signal, 99.5))
 
     def _dark(self, index: int):
         """Dark of one frame as float32 for display (0 when it has none); converted per frame shown, not up front."""
@@ -232,7 +249,9 @@ class CameraReview(QDialog):
         if not 0 <= index < len(self.run.frames):
             return
         frame = np.asarray(self.run.frames[index], dtype=np.float32)
-        self.image.setImage(frame - self._dark(index), autoLevels=False, levels=self.levels)
+        unmatched = self._unmatched(index)
+        levels = (0.0, max(1.0, self._level(index, sample=True))) if unmatched else self.levels
+        self.image.setImage(frame - self._dark(index), autoLevels=False, levels=levels)
         p = self.run.points[index]
         cam = p["camera"]
         reported = p.get("reported_nm")
@@ -240,7 +259,9 @@ class CameraReview(QDialog):
             f"#{p['index']}  {p['direction']}  set {p['target_nm']:g} nm"
             + (f"  (reported {reported:g} nm)" if reported is not None else "")
             + f"   T {cam.get('temperature_c')} °C   saturated px in frame: {cam.get('saturated_pixels')}"
-            + f"   common display scale 0–{self.levels[1]:.0f} counts")
+            + (f"   NO MATCHING DARK (raw counts)   own display scale 0–{levels[1]:.0f} counts" if unmatched else
+               f"   common display scale 0–{levels[1]:.0f} counts"
+               + (f"   dark: {self.run.dark_label(index)}" if self.run.has_dark else "")))
 
     def _mouse_moved(self, pos):
         point = self.image_plot.getViewBox().mapSceneToView(pos)
@@ -278,7 +299,8 @@ class CameraReview(QDialog):
         raw, dark = float(self.run.frames[index][y, x]), 0.0 if dark_frame is None else float(dark_frame[y, x])
         saturated = self.run.max_intensity is not None and raw >= self.run.max_intensity
         text = (f"{ra.describe_pixel(self.run.manifest['camera_settings'], self.run.shape, x, y)}: "
-                f"raw {raw:g}, dark {dark:g}, signal {raw - dark:g}" + ("  SATURATED" if saturated else ""))
+                + (f"raw {raw:g}, dark n/a — no matching dark (frame not dark-subtracted)" if self._unmatched(index) else
+                    f"raw {raw:g}, dark {dark:g}, signal {raw - dark:g}") + ("  SATURATED" if saturated else ""))
         self.pixel_lbl.setText(text)
         return text
 

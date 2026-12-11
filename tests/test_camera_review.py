@@ -491,6 +491,30 @@ class ReviewDialogTests(unittest.TestCase):
         self.assertEqual(sha(root), before)
         dialog.close()
 
+    def test_dialog_flags_unmatched_frame(self):
+        from gui.camera_review import CameraReview
+        frames = {("forward", 500.0 + i): two_level(400, 200) for i in range(5)}
+        root = make_run(self.tmp / "sub" / "run", frames, dark_temperature=0.0)
+        m = json.loads((root / "manifest.json").read_text())
+        for i, p in enumerate(m["points"]):
+            p["camera"]["temperature_c"] = 0.0 if i < 3 else 8.0
+        AnalysisTests.mutated(root, m)
+        dialog = CameraReview(root)
+        self.assertIn("2 without a matching dark", dialog.info.text())
+        dialog.show_frame(0)
+        self.assertIn("dark: own", dialog.frame_lbl.text())
+        scale = dialog.levels[1]
+        dialog.show_frame(3)
+        self.assertIn("NO MATCHING DARK (raw counts)", dialog.frame_lbl.text())
+        self.assertEqual(dialog.levels[1], scale)  # unmatched raw frames do not inflate the common scale
+        dialog.choice.setCurrentIndex(3)
+        text = dialog.read_pixel(2.5, 3.5)
+        self.assertIn("no matching dark", text)
+        self.assertNotIn("dark 0", text)
+        dialog.choice.setCurrentIndex(0)
+        self.assertIn("dark 100", dialog.read_pixel(2.5, 3.5))
+        dialog.close()
+
     def test_invalid_white_is_reported_not_used(self):
         from gui.camera_review import CameraReview
         frames = {("forward", 500.0): two_level(400, 200)}
