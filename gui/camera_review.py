@@ -104,6 +104,7 @@ class CameraReview(QDialog):
                  white_root: Path | None = None):
         super().__init__(parent)
         self.run = ra.load_camera_run(Path(root), temperature_tolerance_c)
+        self._dark_f32: dict[int, tuple] = {}
         self.root = self.run.root
         self.white, white_note = None, ""
         if white_root:
@@ -246,7 +247,12 @@ class CameraReview(QDialog):
     def _dark(self, index: int):
         """Dark of one frame as float32 for display (0 when it has none); converted per frame shown, not up front."""
         dark = self.run.darks[index]
-        return np.broadcast_to(np.float32(0), self.run.shape) if dark is None else np.asarray(dark, dtype=np.float32)
+        if dark is None:
+            return np.broadcast_to(np.float32(0), self.run.shape)
+        cached = self._dark_f32.get(id(dark))  # darks are shared between points; the entry keeps `dark` alive
+        if cached is None:
+            cached = self._dark_f32[id(dark)] = (dark, np.asarray(dark, dtype=np.float32))
+        return cached[1]
 
     def show_frame(self, index: int):
         if not 0 <= index < len(self.run.frames):
