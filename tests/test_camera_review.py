@@ -177,10 +177,12 @@ class AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(ra.analyze(run, BOXES, white)[0]["a_reflectance"], 0.5)
         for name, other in (("gain", make_dark_run(self.tmp / "d_gain", gain=11)),
                             ("serial", make_dark_run(self.tmp / "d_serial", serial="S2")),
-                            ("hot", make_dark_run(self.tmp / "d_hot", temperature=30.0)),
-                            ("sample", self.root)):  # unusable explicit darks are skipped
-            used = ra.load_camera_run(bare, dark_root=other)  # only the sibling camera_dark_1 fits
-            self.assertEqual({used.dark_label(i) for i in range(5)}, {"camera_dark_1"}, name)
+                            ("sample", self.root)):  # an unusable explicit dark is an error, not skipped
+            with self.assertRaises(ValueError, msg=name):
+                ra.load_camera_run(bare, dark_root=other)
+        hot = make_dark_run(self.tmp / "d_hot", temperature=30.0)  # fits settings: only per-point unmatched rule
+        used = ra.load_camera_run(bare, dark_root=hot)  # only the sibling camera_dark_1 fits
+        self.assertEqual({used.dark_label(i) for i in range(5)}, {"camera_dark_1"})
         both = ra.load_camera_run(self.root, dark_root=dark)  # own dark wins the tie
         self.assertEqual({both.dark_label(i) for i in range(5)}, {"own"})
 

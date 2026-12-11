@@ -135,7 +135,7 @@ def _may_be_dark(folder: Path, manifest: dict) -> bool:
 
 def dark_candidates(root: Path, manifest: dict, dark_root: Path | None = None) -> list[DarkCandidate]:
     """The run's own camera_dark, then every usable camera_dark run next to the run, then `dark_root`.
-    A bad own dark raises; unusable folder darks are skipped."""
+    A bad own or explicit `dark_root` raises; unusable folder darks are skipped."""
     root = Path(root).resolve()
     found: list[DarkCandidate] = []
     own = manifest.get("references", {}).get("camera_dark")
@@ -145,8 +145,12 @@ def dark_candidates(root: Path, manifest: dict, dark_root: Path | None = None) -
         found.append(DarkCandidate(None, own, {"kind": "own", "reference": own,
                                                "temperature_c": own.get("temperature_c")}, root))
     folders = [p for p in sorted(root.parent.iterdir()) if p.is_dir() and p.resolve() != root]
-    if dark_root is not None:
-        folders.append(Path(dark_root))
+    explicit = None
+    if dark_root is not None:  # the caller chose it: an unusable one is an error, not a silent skip
+        dark_root = Path(dark_root).resolve()
+        ref, source = _separate_dark_ref(dark_root, manifest)
+        explicit = DarkCandidate(None, ref, {**source, "temperature_c": ref.get("temperature_c")}, dark_root)
+        folders = [p for p in folders if p.resolve() != dark_root]
     seen: set[Path] = set()
     for folder in folders:
         folder = folder.resolve()
@@ -160,7 +164,7 @@ def dark_candidates(root: Path, manifest: dict, dark_root: Path | None = None) -
         except Exception:  # any unreadable or foreign run is simply not a candidate
             continue
         found.append(DarkCandidate(None, ref, {**source, "temperature_c": ref.get("temperature_c")}, folder))
-    return found
+    return found + [explicit] if explicit else found
 
 
 def match_dark(rec: dict, manifest: dict, shape, candidates: list[DarkCandidate],

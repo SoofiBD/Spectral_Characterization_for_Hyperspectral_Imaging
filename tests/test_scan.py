@@ -612,15 +612,20 @@ def _dark_fixture(tmp, **sample_over):
 
 
 def test_envi_no_dark_raw():
-    """Without any candidate dark (an explicit dark of other settings is skipped) the export is raw counts."""
+    """Without any candidate dark the export is raw counts."""
     tmp = Path(tempfile.mkdtemp())
     sample, _, other = _dark_fixture(tmp)
-    for kwargs in ({}, {"dark_session": other}):
-        hdr = export_envi(sample, tmp / f"raw{len(kwargs)}", **kwargs)
-        h = read_envi_header(hdr)
-        assert h["dark subtracted"] == "false" and h["dark source"] == "none"
-        info = json.loads((hdr.parent / "cube.json").read_text())
-        assert all(b["dark"] is None for b in info["bands"])
+    hdr = export_envi(sample, tmp / "raw")
+    h = read_envi_header(hdr)
+    assert h["dark subtracted"] == "false" and h["dark source"] == "none"
+    info = json.loads((hdr.parent / "cube.json").read_text())
+    assert all(b["dark"] is None for b in info["bands"])
+    for bad, why in ((other, "settings"), (sample, "camera dark")):  # an unusable explicit dark is an error
+        try:
+            export_envi(sample, tmp / f"bad_{bad.name}", dark_session=bad)
+            raise AssertionError("mismatched dark accepted: " + bad.name)
+        except ValueError as exc:
+            assert why in str(exc), exc
     print("ENVI without a candidate dark: raw counts OK")
 
 
