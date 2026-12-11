@@ -172,13 +172,15 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      camera dark; Browse… for other folders) and opens a read-only review without prompts. Each frame
      gets its own dark: the run's own `camera_dark`, else a verified `camera_dark` run in the same `data/`
      folder. A dark matches when camera, settings, exposure, shape and temperature (within ΔT) agree; the
-     nearest temperature wins, the run's own dark on a tie. Each frame label names its dark or says
-     `NO MATCHING DARK (raw counts)`. Such frames are NaN and flagged `no_matching_dark` in the ROI/pixel
-     results and are left out of the curves. To rescue a run without a usable dark, take a dark later:
+     nearest temperature wins, the run's own dark on a tie. When the run has candidate darks, each frame
+     label names its dark or says `NO MATCHING DARK (raw counts)`; a run with no candidate dark shows raw
+     counts everywhere (the dialog says so). A frame without a matching dark is shown as raw counts, but
+     all its analysis values are NaN or omitted: flagged `no_matching_dark` in the ROI results, NaN signal
+     with `dark = none` in the pixel spectrum rows, left out of the curves. To rescue a run without a usable dark, take a dark later:
      Camera tab → **Take Dark…** with the same settings and exposure, at the scan temperature (see
      `temperature_settle.end_c` in the manifest), and keep the folder in `data/`. It is found
-     automatically. A dark folder that cannot be used is skipped; an explicitly chosen dark that cannot be
-     used raises an error. White correction needs darks for both runs. The review shows all frames on one common display scale at full resolution
+     automatically. A dark folder that cannot be used is skipped (an explicit dark passed through the analysis API that
+     cannot be used raises; the GUI never passes one). White correction needs darks for both runs. The review shows all frames on one common display scale at full resolution
      (zoom with the mouse wheel to see single pixels), two regions A/B (in pixels of the stored frame), their
      dark-subtracted means ± standard error and A/B versus set wavelength for forward and backward
      points. Saturated pixels inside a region, a denominator below 3 standard errors and an unknown
