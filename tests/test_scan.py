@@ -860,6 +860,65 @@ def test_validate_params_single_source():
     print("validate_params single source OK")
 
 
+def test_peak_not_biased_by_median_tie():
+    from analysis.spectral_analysis import analyze_spectrum
+    wl = np.arange(400, 700, 0.5)
+    for c in (549.9, 549.95, 550.2):
+        r = analyze_spectrum(wl, 100 + 1000 * np.exp(-0.5 * ((wl - c) / 2) ** 2), 550)
+        assert abs(r.measured_peak - c) < 0.02 and r.peak_intensity > 990, (c, r)
+    print("peak sample refinement OK")
+
+
+def test_failed_move_clears_position():
+    mono = MonochromatorController(SimulationState())
+    mono.connect("SIMULATED")
+    mono.goto(500)
+    try:
+        mono.goto(5000)  # simulator replies ERROR:OUT_OF_RANGE
+        raise AssertionError("expected error")
+    except MonochromatorError:
+        pass
+    assert mono.position_nm is None
+    print("failed move clears position OK")
+
+
+def test_camera_dark_keeps_its_own_settings():
+    tmp = Path(tempfile.mkdtemp())
+    coord, cam, states, points = run(tmp, measure_dark=True)
+    try:
+        coord.run()
+        refs = coord.session.manifest["references"]
+        assert refs["camera_dark"]["settings"] == coord.session.manifest["camera_settings"]  # normal path
+        del refs["camera_dark"]
+        coord._camera_dark = {"file": "x.npy", "settings": {"exposure_us": 1}}  # dark taken with other settings
+        coord._record_references()
+        assert coord.session.manifest["references"]["camera_dark"]["settings"] == {"exposure_us": 1}
+    finally:
+        cam.close()
+    print("camera dark settings kept OK")
+
+
+def test_failed_config_clears_camera_settings():
+    tmp = Path(tempfile.mkdtemp())
+    cam = ASICameraClient(simulate=True, log_path=tmp / "camera.log")
+    try:
+        cam.configure(CAMERA["exposure_us"], CAMERA["gain"], CAMERA["offset"], CAMERA["bin"], CAMERA["roi"])
+        assert cam.settings is not None
+        try:
+            cam.configure(2000, 100, 50, 1, (0, 0, 999999, 999999))
+        except CameraError:
+            pass
+        assert cam.settings is None
+        try:
+            cam.expose(tmp / "f.npy")
+            raise AssertionError("expose must refuse after a failed CONFIG")
+        except CameraError:
+            pass
+    finally:
+        cam.close()
+    print("failed CONFIG clears settings OK")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

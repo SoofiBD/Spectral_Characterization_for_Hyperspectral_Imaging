@@ -61,6 +61,9 @@ def analyze_spectrum(wavelength: np.ndarray, intensity: np.ndarray,
     idx = np.flatnonzero(mask)
     smooth = median_filter(y, size=3)
     i_peak = int(idx[np.argmax(smooth[idx])])
+    # The median filter ties the true maximum with its larger neighbour: refine on the raw samples
+    lo, hi = max(i_peak - 1, idx[0]), min(i_peak + 1, idx[-1])
+    i_peak = lo + int(np.argmax(y[lo:hi + 1]))
     peak_val = float(y[i_peak])
 
     nan_result = LineResult(set_wavelength if set_wavelength is not None else np.nan,

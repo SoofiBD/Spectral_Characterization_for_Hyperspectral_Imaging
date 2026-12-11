@@ -27,6 +27,12 @@ def main():
     QMessageBox.critical=lambda *args,**kw: warnings.append(args[2])
     QMessageBox.information=lambda *args,**kw: None
     QMessageBox.question=lambda *args,**kw: QMessageBox.Yes
+    from gui.widgets import IntSpinBox, commit_spinboxes
+    box=IntSpinBox();box.setRange(-10000,100000);box.setValue(97)
+    for text in ('','-'):
+        box.lineEdit().setText(text);commit_spinboxes(box)
+        assert box.value()==97,(text,box.value())  # cleared field keeps its value, not the minimum
+    box.lineEdit().setText('120');commit_spinboxes(box);assert box.value()==120
     with tempfile.TemporaryDirectory(prefix='spectral-gui-test-') as tmp:
         win=MainWindow(Path(tmp),simulate=True);win.show()
         win.mono.connect('SIMULATED');win.hdx.connect(simulate=True)

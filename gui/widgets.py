@@ -122,6 +122,13 @@ class IntSpinBox(QSpinBox):
         super().__init__(*args, **kwargs)
         _setup(self)
 
+    def valueFromText(self, text: str) -> int:
+        # Empty or partial text ("", "-") keeps the current value instead of Qt's minimum
+        try:
+            return int(text.replace(self.suffix().strip(), "").replace(self.prefix().strip(), "").strip())
+        except ValueError:
+            return self.value()
+
     def focusInEvent(self, event):
         super().focusInEvent(event)
         QTimer.singleShot(0, self.selectAll)

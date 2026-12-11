@@ -43,6 +43,8 @@ def draw_plots(plots: dict[str, pg.PlotWidget], df: pd.DataFrame, profiles: dict
         else:
             pw.plotItem.legend.clear()
     if df is None or df.empty or "measured_peak" not in df:  # spectral plots need HDX data
+        for key, title, *_ in PLOT_DEFS if df is not None and not df.empty else ():  # rows but no HDX
+            plots[key].setTitle(f"{title}: needs HDX spectra (camera-only runs have none)", color=fg, size="11pt")
         return
     fwd = df[df["direction"] == "forward"].sort_values("set_wavelength")
     bwd = df[df["direction"] == "backward"].sort_values("set_wavelength")

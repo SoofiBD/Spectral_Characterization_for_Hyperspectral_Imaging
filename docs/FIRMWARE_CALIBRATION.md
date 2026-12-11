@@ -6,6 +6,16 @@
 > manifest. The steps below are kept for reference; if a drift proportional to the wavelength comes
 > back, repeat the verification in step 6 before changing `NM_SCALE` again.
 
+> **Status 2026-12-11:** the drift is back on the current setup. After `SET:399.6`, moving up only,
+> `GOTO` 500/600/700 gave counter 498.4/597.4/696.1 (slope 0.9873, max residual 0.21 nm). The
+> software correction is active again with `NM_SCALE = 0.9873`. Runs recorded 2026-12-03 to
+> 2026-12-11 with `nm_scale = 1.0` have a wavelength axis about 1.3 % short of the counter
+> (about 4 nm at 720 nm when SET near 400 nm). Moving 720 -> 380 -> 400 lost a further ~0.3 nm on
+> the direction change (backlash); approach every target from below.
+> Check with the new scale: SET 502.3, GOTO 600 -> counter 600.1. Reconnecting the port did not
+> reset the Arduino to 0 on this board, and neither did unplugging everything: the firmware keeps
+> its position across power cycles. SET is needed only if the grating moved without the program.
+
 ## Background
 
 Lab measurement on 2026-10-16 (mechanical wavelength counter vs firmware position, 0-800 nm,
@@ -90,9 +100,8 @@ scans). Simulation uses 1.0. Each scan manifest records the value under
 
 ## Notes
 
-- Every Arduino reset (port opened, USB replugged, program restarted) sets the firmware position
-  to 0. After each connect, read the counter and `SET` once before scanning. This is unrelated
-  to the scale error and is not fixed by this change.
+- Superseded 2026-12-11: the current firmware keeps its position across reconnects and power
+  cycles. Compare with the counter after connecting; `SET` only on a mismatch.
 - Data recorded before this correction has a wavelength axis that is about 1.2 % off (about
   5 nm at 800 nm when zeroed near 400 nm). Raw data is never edited; take that into account in
   analysis or repeat the measurement.
