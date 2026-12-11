@@ -6,6 +6,7 @@ same settings). Raw files are only read.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -128,6 +129,18 @@ class DarkCandidate:
         return self.dark
 
 
+def _may_be_dark(folder: Path, manifest: dict) -> bool:
+    """Cheap pre-filter on the plain manifest (no hashing): a camera_dark of this camera and settings."""
+    try:
+        dm = json.loads((folder / MANIFEST).read_text())
+        return (dm["parameters"]["kind"] == "camera_dark"
+                and all(dm["devices"]["camera"].get(k) == manifest["devices"]["camera"].get(k)
+                        for k in IDENTITY_KEYS["camera"])
+                and settings_key(dm["camera_settings"]) == settings_key(manifest["camera_settings"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def dark_candidates(root: Path, manifest: dict, dark_root: Path | None = None) -> list[DarkCandidate]:
     """The run's own camera_dark, then every usable camera_dark run next to the run, then `dark_root`.
     A bad own dark raises; unusable folder darks are skipped."""
@@ -148,6 +161,8 @@ def dark_candidates(root: Path, manifest: dict, dark_root: Path | None = None) -
         if folder in seen or folder == root:
             continue
         seen.add(folder)
+        if not _may_be_dark(folder, manifest):
+            continue
         try:
             ref, source = _separate_dark_ref(folder, manifest)
         except Exception:  # any unreadable or foreign run is simply not a candidate

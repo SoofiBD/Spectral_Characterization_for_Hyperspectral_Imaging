@@ -368,6 +368,21 @@ class DarkMatchTests(unittest.TestCase):
         self.assertEqual(cands, [])
         self.assertIsNone(found)
 
+    def test_sample_siblings_are_not_hashed(self):
+        folder, root = self.run_in_folder(dark=False)
+        other = make_run(folder / "other_sample", self.frames)
+        (other / "0000_forward_500nm.npy").unlink()  # load_verified would report a problem
+        make_dark_run(folder / "d_good")
+        seen = []
+        real = refs.load_verified
+        refs.load_verified = lambda r: (seen.append(Path(r).name), real(r))[1]
+        try:
+            _, cands = self.match(root, 20.0)
+        finally:
+            refs.load_verified = real
+        self.assertEqual(seen, ["d_good"])
+        self.assertEqual(len(cands), 1)
+
     def test_candidates_skip_broken_runs(self):
         folder, root = self.run_in_folder(dark=False)
         (folder / "junk").mkdir()
