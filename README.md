@@ -26,6 +26,10 @@ On Windows, activate with `.venv\Scripts\activate` instead. Alternatively, use
 `./run.sh --simulate` on macOS/Linux or `run.bat --simulate` on Windows; the launchers
 create the environment and install dependencies on first use.
 
+On macOS, `tools/make_mac_app.sh` creates `~/Applications/Spectral Characterization.app`, which
+starts this folder through `run.sh` by double-click (output goes to `logs/app_launch.log`). Run the
+script again after moving the project folder.
+
 To use physical devices, start with `python main.py` and connect the required instruments.
 The application does not connect to devices automatically on launch.
 
