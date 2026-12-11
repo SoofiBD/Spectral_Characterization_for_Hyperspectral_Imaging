@@ -365,6 +365,26 @@ class DarkMatchTests(unittest.TestCase):
         self.assertEqual(found.source["kind"], "own")
         self.assertEqual(found.source["temperature_c"], 20.0)
 
+    def test_folder_dark_with_unknown_temperature_not_applied(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "dark_unknown", temperature=None)
+        found, cands = self.match(root, 20.0)
+        self.assertEqual(len(cands), 1)
+        self.assertIsNone(found)
+
+    def test_folder_dark_needs_known_frame_temperature(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "dark_known", temperature=20.0)
+        found, _ = self.match(root, None)
+        self.assertIsNone(found)
+
+    def test_own_dark_with_unknown_temperature_still_accepted(self):
+        _, root = self.run_in_folder(dark_temperature=None)
+        found, _ = self.match(root, 20.0)
+        self.assertEqual(found.source["kind"], "own")
+        found, _ = self.match(root, None)
+        self.assertEqual(found.source["kind"], "own")
+
     def test_nearest_temperature_wins(self):
         folder, root = self.run_in_folder(dark_temperature=10.0)
         make_dark_run(folder / "dark_0", temperature=0.0)

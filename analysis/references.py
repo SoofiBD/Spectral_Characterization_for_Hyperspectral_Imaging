@@ -114,6 +114,7 @@ class DarkCandidate:
     ref: dict
     source: dict
     root: Path
+    auto: bool = False  # found in the run's folder (not chosen by the operator): needs known temperatures
 
     def load(self) -> np.ndarray:
         if self.dark is None:
@@ -163,18 +164,20 @@ def dark_candidates(root: Path, manifest: dict, dark_root: Path | None = None) -
             ref, source = _separate_dark_ref(folder, manifest)
         except Exception:  # any unreadable or foreign run is simply not a candidate
             continue
-        found.append(DarkCandidate(None, ref, {**source, "temperature_c": ref.get("temperature_c")}, folder))
+        found.append(DarkCandidate(None, ref, {**source, "temperature_c": ref.get("temperature_c")}, folder, auto=True))
     return found + [explicit] if explicit else found
 
 
 def match_dark(rec: dict, manifest: dict, shape, candidates: list[DarkCandidate],
                tolerance: float) -> DarkCandidate | None:
     """The candidate with the nearest temperature among those whose settings, exposure, shape and
-    temperature (± tolerance) fit this frame; the earlier candidate wins a tie. None if none fits."""
+    temperature (± tolerance) fit this frame (a folder dark also needs both temperatures known); the earlier candidate wins a tie. None if none fits."""
     frame_settings = settings_key(rec.get("settings", manifest["camera_settings"]))
     best, best_gap = None, None
     for cand in candidates:
         ref = cand.ref
+        if cand.auto and (ref.get("temperature_c") is None or rec.get("temperature_c") is None):
+            continue  # an unattended folder dark is applied only when both temperatures are known
         if settings_key(ref.get("settings", manifest["camera_settings"])) != frame_settings:
             continue
         try:
