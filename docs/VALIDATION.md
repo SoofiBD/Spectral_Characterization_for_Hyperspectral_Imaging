@@ -76,9 +76,10 @@ A camera dark is optional during a scan. The ROI review and the ENVI export choo
 (per band) among the run's own dark and verified `camera_dark` runs in the same `data/` folder (for example
 Camera tab → Take Dark recorded later). A dark is used only when camera identity, settings, exposure and
 frame shape match and the temperature difference is within the limit; the nearest temperature wins.
-Frames without a matching dark are shown as raw counts in the review, but their analysis values are
-NaN or omitted (flagged `no_matching_dark` in ROI results, left out of curves). The ENVI export is refused if any band lacks a matching dark while dark candidates exist; with no
-dark at all it holds raw counts (camera offset and dark current included; `dark source = none` in the
+Frames without a matching dark are shown as raw counts in the review, but their means,
+uncertainties and ratios are NaN (flag `no_matching_dark` in ROI results) and they are left out of
+curves; pixel and saturation counts stay. The ENVI export is refused if any band lacks a matching dark
+while dark candidates exist; with no dark at all it holds raw counts (camera offset and dark current included; `dark source = none` in the
 header). White correction is refused without darks.
 
 For camera white correction, acquire a separate scan with **This scan measures a white reference**

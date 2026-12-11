@@ -175,8 +175,9 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      nearest temperature wins, the run's own dark on a tie. When the run has candidate darks, each frame
      label names its dark or says `NO MATCHING DARK (raw counts)`; a run with no candidate dark shows raw
      counts everywhere (the dialog says so). A frame without a matching dark is shown as raw counts, but
-     all its analysis values are NaN or omitted: flagged `no_matching_dark` in the ROI results, NaN signal
-     with `dark = none` in the pixel spectrum rows, left out of the curves. To rescue a run without a usable dark, take a dark later:
+     its means, uncertainties and ratios are NaN (flag `no_matching_dark` in the ROI results; NaN signal
+     with `dark = none` in pixel spectrum rows) and it is left out of the curves; pixel and saturation
+     counts stay. To rescue a run without a usable dark, take a dark later:
      Camera tab → **Take Dark…** with the same settings and exposure, at the scan temperature (see
      `temperature_settle.end_c` in the manifest), and keep the folder in `data/`. It is found
      automatically. A dark folder that cannot be used is skipped (an explicit dark passed through the analysis API that
