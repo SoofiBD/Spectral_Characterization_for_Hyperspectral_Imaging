@@ -199,6 +199,9 @@ class ScanCoordinator:
             c = p["camera"]
             s.manifest["camera_settings"] = self.camera.configure(
                 c["exposure_us"], c["gain"], c["offset"], c["bin"], tuple(c.get("roi", (0, 0, 0, 0))))
+        if (settle := self._settle_temperature()) is not None:
+            s.manifest["temperature_settle"] = settle
+            s.checkpoint()
         if self.hdx is not None:  # HDX dark state; the camera dark is recorded as references.camera_dark
             s.manifest["parameters"]["dark"] = ("measured before scan" if p["measure_dark"] else
                                                 "existing dark" if self.hdx.dark_active else "none (raw counts)")
@@ -221,6 +224,30 @@ class ScanCoordinator:
         s.checkpoint()
         for i, (direction, w) in enumerate(plan):
             self._point(i, direction, w)
+
+    def _settle_temperature(self, poll_s=5.0, window_s=60.0, band_c=0.3, timeout_s=1200.0,
+                            sleep=time.sleep, clock=time.monotonic) -> dict | None:
+        """Wait until the sensor temperature held within band_c for window_s. Reads it by re-sending
+        COOLER with the current values (no state change). None when there is no cooler to wait for."""
+        cam = self.camera
+        controls = (cam.settings or {}).get("controls", {}) if cam is not None and not cam.simulated else {}
+        if (controls.get("cooler_on") or {}).get("value") != 1:
+            return None
+        target = (controls.get("target_temp_c") or {}).get("value")
+        t0, readings = clock(), []
+        while True:
+            self._check_abort()
+            t = cam.set_cooler(True, target)["temperature_c"]
+            now = clock()
+            readings.append((now, t))
+            self._set(State.PREPARING, f"waiting for sensor temperature: {t:.1f} °C (target {target} °C)")
+            recent = [v for ts, v in readings if ts >= now - window_s]
+            if now - t0 >= window_s and max(recent) - min(recent) <= band_c:
+                return {"start_c": readings[0][1], "end_c": t, "target_c": target, "duration_s": now - t0}
+            if now - t0 >= timeout_s:
+                raise RuntimeError(f"Sensor temperature not stable within {timeout_s / 60:.0f} min "
+                                   f"(last {t:.1f} °C, target {target} °C)")
+            sleep(poll_s)
 
     def _move(self, target):
         started, clock = utc_now(), time.monotonic()

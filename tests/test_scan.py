@@ -16,7 +16,7 @@ sys.path.insert(0, str(BASE))
 
 import numpy as np
 
-from acquisition.coordinator import ScanCoordinator, State, validate_params
+from acquisition.coordinator import ScanAborted, ScanCoordinator, State, validate_params
 from acquisition.session import load_verified
 from analysis.cube_export import export_envi, read_envi_header
 from devices.asi_camera import ASICameraClient, CameraError
@@ -969,6 +969,67 @@ def test_failed_config_clears_camera_settings():
     finally:
         cam.close()
     print("failed CONFIG clears settings OK")
+
+class StubCooledCamera:
+    simulated = False
+
+    def __init__(self, temps, cooler_on=1, on_poll=None):
+        self.temps, self.calls, self.on_poll = iter(temps), 0, on_poll
+        self.settings = {"controls": {"cooler_on": {"value": cooler_on}, "target_temp_c": {"value": 0}}}
+
+    def set_cooler(self, on, target_c):
+        self.calls += 1
+        if self.on_poll:
+            self.on_poll(self.calls)
+        return {"temperature_c": next(self.temps)}
+
+
+def settle(cam):
+    coord = ScanCoordinator(None, None, {}, Path("."), camera=cam)
+    now = [0.0]
+    def sleep(s):
+        now[0] += s
+    return coord, lambda: coord._settle_temperature(sleep=sleep, clock=lambda: now[0])
+
+
+def test_settle_waits_until_stable():
+    def temps():
+        yield from (8, 6, 4, 2, 0.5)
+        while True:
+            yield 0.1
+    _, go = settle(StubCooledCamera(temps()))
+    r = go()
+    assert r["start_c"] == 8 and abs(r["end_c"] - 0.1) < 1e-9 and r["target_c"] == 0 and r["duration_s"] >= 60, r
+    print("settle waits until stable OK")
+
+
+def test_settle_timeout():
+    _, go = settle(StubCooledCamera(20 - 0.5 * i for i in range(10000)))
+    try:
+        go()
+        raise AssertionError("must time out")
+    except RuntimeError as e:
+        assert "20 min" in str(e) and "target 0" in str(e) and "last" in str(e), e
+    print("settle timeout OK")
+
+
+def test_settle_abort():
+    cam = StubCooledCamera(range(100, 0, -1))
+    coord, go = settle(cam)
+    cam.on_poll = lambda n: setattr(coord, "_abort", n >= 3)
+    try:
+        go()
+        raise AssertionError("must abort")
+    except ScanAborted:
+        assert cam.calls == 3
+    print("settle abort OK")
+
+
+def test_settle_skipped_cooler_off():
+    cam = StubCooledCamera([], cooler_on=0)
+    _, go = settle(cam)
+    assert go() is None and cam.calls == 0
+    print("settle skipped OK")
 
 
 if __name__ == "__main__":
