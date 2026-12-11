@@ -25,7 +25,7 @@ import numpy as np
 
 from acquisition.archive import load_raw
 from acquisition.session import MANIFEST, camera_frames, file_record, load_verified, utc_now
-from analysis.references import check_camera_frame, check_temperature, check_white_pair, dark_candidates, match_dark
+from analysis.references import check_camera_frame, check_temperature, check_white_pair, dark_candidates, point_dark
 
 ROI_VERSION = "1"
 MIN_SNR = 3.0          # a denominator below MIN_SNR standard errors gives no ratio
@@ -105,13 +105,7 @@ def load_camera_run(root: Path, temperature_tolerance_c: float = 2.0, dark_root:
                 raise ValueError(f"{label}: frame must be 2D RAW16 with the run's shape")
             check_camera_frame(cam, manifest, frame.shape, temperature_tolerance_c=temperature_tolerance_c, label=label)
             repeats.append(frame)
-        # a point recorded before the run's own dark cannot use it
-        usable = [c for c in candidates if not (c.source["kind"] == "own" and "references" in point
-                                                and "camera_dark" not in point["references"])]
-        match = match_dark(recs[0], manifest, repeats[0].shape, usable, temperature_tolerance_c)
-        if match is not None and any(match_dark(r, manifest, repeats[0].shape, [match], temperature_tolerance_c)
-                                     is None for r in recs[1:]):
-            match = None
+        match = point_dark(point, recs, manifest, repeats[0].shape, candidates, temperature_tolerance_c)
         frames.append(repeats[0] if len(repeats) == 1 else FrameMean(repeats))
         darks.append(match.dark if match else None)
         sources.append(match.source if match else None)

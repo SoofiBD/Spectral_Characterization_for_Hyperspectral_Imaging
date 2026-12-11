@@ -699,21 +699,6 @@ class CharacterizationPanel(QWidget):
         # The hashing load runs off the GUI thread; the dialog opens once the run is known to be readable.
         self._background(lambda: load_camera_run(Path(path), tolerance), opened, "Cannot review camera scan")
 
-    def _separate_dark(self, run: Path, without: str) -> tuple[bool, Path | None]:
-        """For a run without its own camera dark, offer a separately recorded dark run.
-        Returns (go on, dark run or None); (False, None) when the operator cancels the choice."""
-        try:
-            has_dark = "camera_dark" in json.loads((Path(run) / "manifest.json").read_text()).get("references", {})
-        except (OSError, ValueError):
-            return True, None  # unreadable manifest: the review/export reports the actual error
-        if has_dark or QMessageBox.question(
-                self, "No camera dark", "This run has no camera dark. Use a separately recorded dark "
-                f"(Camera tab → Take Dark, same settings)?\n\nNo: {without}.") != QMessageBox.Yes:
-            return True, None
-        dark = RunPicker.choose(self.data_dir, self, kind="camera_dark", title="Choose camera dark run",
-                                camera_only=False)
-        return dark is not None, dark
-
     def load_run(self):
         path = QFileDialog.getExistingDirectory(self, "Open verified run", str(self.data_dir))
         if path:
@@ -819,9 +804,6 @@ class CharacterizationPanel(QWidget):
 
     def export_cube(self):
         """ENVI cube from the run's verified RAW16 frames (forward scan); raw files stay untouched."""
-        chosen, dark = self._separate_dark(self.run_dir, "export raw counts without dark subtraction")
-        if not chosen:
-            return
         run, tolerance = self.run_dir, self.temp_tolerance.value()
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")  # a new folder: earlier cubes are kept
         white = Path(self.white_path.text()) if self.white_path.text().strip() else None
@@ -830,5 +812,5 @@ class CharacterizationPanel(QWidget):
             self.last_cube = hdr
             self.log_message.emit(f"ENVI cube written to {hdr}")
         self._background(lambda: export_envi(run, run.parent / f"{run.name}_envi_{stamp}", white_session=white,
-                                             temperature_tolerance_c=tolerance, dark_session=dark),
+                                             temperature_tolerance_c=tolerance),
                          done, "ENVI export failed")

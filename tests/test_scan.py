@@ -4,6 +4,7 @@
 """
 
 import json
+import shutil
 import sys
 import tempfile
 import threading
@@ -78,7 +79,7 @@ def test_single_point_end_to_end():
     cam, settings = manifest["devices"]["camera"], manifest["camera_settings"]
     assert (h["samples"], h["lines"], h["bands"], h["data type"], h["interleave"]) == ("64", "32", "1", "4", "bsq")
     assert h["cube version"] == "5" and h["units"] == "counts" and h["dark subtracted"] == "true"
-    assert h["dark source"] == "own"
+    assert h["dark source"] == ["own"]
     assert h["wavelength"] == ["500"] and h["band names"] == ["forward 500 nm"] and h["reported wavelength"] == ["500"]
     assert h["sensor type"] == cam["model"] and h["camera serial"] == cam["serial"] == "SIM0000"
     assert (int(h["exposure us"]), int(h["gain"]), int(h["offset"]), int(h["binning"])) == (
@@ -590,39 +591,85 @@ def test_nm_scale_converts_commands_and_positions():
     assert sent == ["SET:402.348", "GOTO:809.553", "GOTO:505.97"], sent
 
 
-def test_envi_with_separate_dark_run():
-    """A scan without a dark uses a Take Dark run (same camera/settings) only when asked."""
+def _dark_fixture(tmp, **sample_over):
+    """Sample run without own dark in tmp/runs plus an exposure-2x Take Dark (never usable) next to it."""
     from acquisition.camera_measurement import record_camera_frame
-    tmp = Path(tempfile.mkdtemp())
+    runs = tmp / "runs"
+    runs.mkdir()
     mono = MonochromatorController(SimulationState())
     mono.connect("SIMULATED")
     cam = ASICameraClient(simulate=True, log_path=tmp / "camera.log")
     try:
-        sample = ScanCoordinator(mono, None, camera_params(stop=510, measure_dark=False), tmp / "sample", cam).run().root
+        sample = ScanCoordinator(mono, None, camera_params(stop=520, step=10, measure_dark=False, **sample_over),
+                                 runs / "sample", cam).run().root
         cam.configure(CAMERA["exposure_us"], CAMERA["gain"], CAMERA["offset"], CAMERA["bin"], CAMERA["roi"])
         dark = record_camera_frame(cam, tmp / "camera_dark_1", "camera_dark").root
         cam.configure(CAMERA["exposure_us"] * 2, CAMERA["gain"], CAMERA["offset"], CAMERA["bin"], CAMERA["roi"])
         other = record_camera_frame(cam, tmp / "camera_dark_2", "camera_dark").root
     finally:
         cam.close()
-    raw = export_envi(sample, tmp / "raw")
-    assert read_envi_header(raw)["dark subtracted"] == "false" and read_envi_header(raw)["dark source"] == "none"
-    hdr = export_envi(sample, tmp / "corrected", dark_session=dark)
-    h, info = read_envi_header(hdr), json.loads((hdr.parent / "cube.json").read_text())
-    assert h["dark subtracted"] == "true" and h["dark source"] == f"separate run {dark.name}"
-    assert info["dark_source"]["kind"] == "separate run" and info["dark_source"]["manifest"]["sha256"]
-    _, points, _ = load_verified(sample)
-    dark_frame = np.load(dark / "frame_0000.npy").astype(np.float32)
-    cube = np.fromfile(hdr.parent / "cube.raw", dtype="<f4").reshape(-1, *dark_frame.shape)
-    first = np.load(sample / sorted(points, key=lambda p: p["target_nm"])[0]["camera"]["file"])
-    assert np.array_equal(cube[0], first.astype(np.float32) - dark_frame)
-    for bad, why in ((other, "settings"), (sample, "camera dark")):
-        try:
-            export_envi(sample, tmp / f"bad_{bad.name}", dark_session=bad)
-            raise AssertionError("mismatched dark accepted: " + bad.name)
-        except ValueError as exc:
-            assert why in str(exc), exc
-    print("ENVI with a separate Take Dark run: subtraction, provenance and mismatch checks OK")
+    return sample, dark, other
+
+
+def test_envi_no_dark_raw():
+    """Without any candidate dark (an explicit dark of other settings is skipped) the export is raw counts."""
+    tmp = Path(tempfile.mkdtemp())
+    sample, _, other = _dark_fixture(tmp)
+    for kwargs in ({}, {"dark_session": other}):
+        hdr = export_envi(sample, tmp / f"raw{len(kwargs)}", **kwargs)
+        h = read_envi_header(hdr)
+        assert h["dark subtracted"] == "false" and h["dark source"] == "none"
+        info = json.loads((hdr.parent / "cube.json").read_text())
+        assert all(b["dark"] is None for b in info["bands"])
+    print("ENVI without a candidate dark: raw counts OK")
+
+
+def test_envi_per_band_dark():
+    """A camera_dark run next to the run (and the explicit one) rescues every band of a run without own dark."""
+    tmp = Path(tempfile.mkdtemp())
+    sample, dark, _ = _dark_fixture(tmp)
+    folder = tmp / "folder"
+    folder.mkdir()
+    shutil.copytree(sample, folder / "sample")  # dark found in a dedicated parent folder
+    shutil.copytree(dark, folder / dark.name)
+    for hdr, name in ((export_envi(folder / "sample", tmp / "a"), dark.name),
+                      (export_envi(sample, tmp / "b", dark_session=dark), dark.name)):
+        h, info = read_envi_header(hdr), json.loads((hdr.parent / "cube.json").read_text())
+        assert h["dark subtracted"] == "true" and h["dark source"] == [name] * 3, h["dark source"]
+        assert all(b["dark"]["kind"] == "separate run" and b["dark"]["manifest"]["sha256"] for b in info["bands"])
+        dark_frame = np.load(dark / "frame_0000.npy").astype(np.float32)
+        cube = np.fromfile(hdr.parent / "cube.raw", dtype="<f4").reshape(-1, *dark_frame.shape)
+        _, points, _ = load_verified(sample)
+        first = np.load(sample / sorted(points, key=lambda p: p["target_nm"])[0]["camera"]["file"])
+        assert np.array_equal(cube[0], first.astype(np.float32) - dark_frame)
+    try:  # output inside a dark session that was used
+        export_envi(sample, dark / "out", dark_session=dark)
+        raise AssertionError("export inside the dark run accepted")
+    except ValueError as exc:
+        assert "outside" in str(exc)
+    print("ENVI per-band dark from folder/explicit dark runs OK")
+
+
+def test_envi_refuses_unmatched_bands():
+    """One band's dark fits, two do not: refuse, name both bands, write nothing."""
+    tmp = Path(tempfile.mkdtemp())
+    sample, dark, _ = _dark_fixture(tmp)
+    m = json.loads((sample / "manifest.json").read_text())
+    good = min(p["target_nm"] for p in m["points"])
+    for p in m["points"]:
+        p["camera"]["temperature_c"] = 20.0 if p["target_nm"] == good else 40.0
+    (sample / "manifest.json").write_text(json.dumps(m))
+    dm = json.loads((dark / "manifest.json").read_text())
+    dm["points"][0]["camera"]["temperature_c"] = 20.0
+    (dark / "manifest.json").write_text(json.dumps(dm))
+    try:
+        export_envi(sample, tmp / "out", dark_session=dark)
+        raise AssertionError("unmatched bands accepted")
+    except ValueError as exc:
+        bad = sorted(p["target_nm"] for p in m["points"] if p["target_nm"] != good)
+        assert all(f"{nm:g} nm (40 °C)" in str(exc) for nm in bad) and f"{good:g} nm" not in str(exc), exc
+    assert not (tmp / "out" / "cube.raw").exists() and not (tmp / "out" / "cube.hdr").exists()
+    print("ENVI refuses unmatched bands and writes nothing OK")
 
 
 def test_camera_repeat_frames_and_sample():

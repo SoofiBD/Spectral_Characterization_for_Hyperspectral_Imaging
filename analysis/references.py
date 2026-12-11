@@ -107,14 +107,6 @@ def _separate_dark_ref(dark_root: Path, manifest: dict) -> tuple[dict, dict]:
     return record, source
 
 
-def separate_dark(dark_root: Path, manifest: dict) -> tuple[np.ndarray, dict, dict]:
-    """(dark array, record, source) from a separately recorded camera dark (Camera tab, Take Dark).
-    It must come from the same camera with the same settings; exposure, shape and temperature are
-    checked against every frame by the caller."""
-    record, source = _separate_dark_ref(dark_root, manifest)
-    return mean_dark(Path(source["session"]), record), record, source
-
-
 @dataclass
 class DarkCandidate:
     """A dark that fits the run's camera and settings; `dark` is read on the first match."""
@@ -198,18 +190,13 @@ def match_dark(rec: dict, manifest: dict, shape, candidates: list[DarkCandidate]
     return best
 
 
-def session_dark(root: Path, manifest: dict, dark_root: Path | None = None):
-    """(dark array or None, its record or None, source) for a run: its own camera_dark, else a
-    separately recorded dark run, else none. A run with its own dark never uses another one."""
-    ref = manifest.get("references", {}).get("camera_dark")
-    if ref and dark_root is not None:
-        raise ValueError("This run has its own camera dark; a separate dark run is not used")
-    if ref:
-        if settings_key(ref.get("settings", manifest["camera_settings"])) != settings_key(manifest["camera_settings"]):
-            raise ValueError("Camera dark settings do not match the session")
-        dark, source = mean_dark(root, ref), {"kind": "own", "reference": ref}
-    elif dark_root is not None:
-        dark, ref, source = separate_dark(dark_root, manifest)
-    else:
-        return None, None, {"kind": "none"}
-    return dark, ref, source
+def point_dark(point: dict, recs: list[dict], manifest: dict, shape, candidates: list[DarkCandidate],
+               tolerance: float) -> DarkCandidate | None:
+    """The dark for one point: the first frame picks it, every repeat must fit it too (else None).
+    A point recorded before the run's own dark cannot use that dark."""
+    usable = [c for c in candidates if not (c.source["kind"] == "own" and "references" in point
+                                            and "camera_dark" not in point["references"])]
+    match = match_dark(recs[0], manifest, shape, usable, tolerance)
+    if match is not None and any(match_dark(r, manifest, shape, [match], tolerance) is None for r in recs[1:]):
+        return None
+    return match
