@@ -494,7 +494,14 @@ class ReviewDialogTests(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows, ra.pixel_spectrum(dialog.run, x, y, dialog.white))
         self.assertIn("reflectance", rows[0])
-        self.assertIn("pixel frame (70, 9)", dialog.signal_plot.plotItem.titleLabel.text)
+        legend = [label.text for _, label in dialog.signal_plot.plotItem.legend.items]
+        self.assertIn("pixel (70, 9)", legend)
+        shown = dialog.run.points[dialog.choice.currentIndex()]["target_nm"]
+        self.assertEqual(dialog.cursors[0].value(), shown)  # cursor follows the shown frame
+        dialog._cursor_moved(type("C", (), {"value": lambda self: dialog.run.points[2]["target_nm"] + 0.4})())
+        self.assertEqual(dialog.run.points[dialog.choice.currentIndex()]["target_nm"],
+                         dialog.run.points[2]["target_nm"])  # dragging snaps to the nearest measured frame
+        self.assertIn(f"{dialog.run.points[2]['target_nm']:g} nm", dialog.cards["a"].text())
         dialog.mode.setCurrentIndex(0)  # counts mode keeps the pixel and drops reflectance
         self.assertNotIn("reflectance", dialog.pixel_rows[0])
         self.assertEqual(dialog.select_pixel(-1, 0), [])
