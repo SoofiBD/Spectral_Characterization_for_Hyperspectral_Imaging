@@ -26,6 +26,10 @@ On Windows, activate with `.venv\Scripts\activate` instead. Alternatively, use
 `./run.sh --simulate` on macOS/Linux or `run.bat --simulate` on Windows; the launchers
 create the environment and install dependencies on first use.
 
+On macOS, `tools/make_mac_app.sh` creates `~/Applications/Spectral Characterization.app`, which
+starts this folder through `run.sh` by double-click (output goes to `logs/app_launch.log`). Run the
+script again after moving the project folder.
+
 To use physical devices, start with `python main.py` and connect the required instruments.
 The application does not connect to devices automatically on launch.
 
@@ -65,13 +69,15 @@ that adds 205 (forward) or 405 HDX exposures. Dark frames/exposures are addition
 
 For HDX USB on macOS, install libusb with `brew install libusb`. Linux USB/serial permissions and
 Windows backend setup are described in the [usage guide](docs/USAGE.md). To enable a physical camera,
-restore the matching ZWO SDK library under `hsi/lamda_hsi/ASI_linux_mac_SDK_V1.41/lib/` and build `asi_camd`
+restore the matching ZWO SDK library under `camera_daemon/ASI_linux_mac_SDK_V1.41/lib/` and build `asi_camd`
 as described in that guide. SDK libraries and local builds are excluded from Git.
 
 ## Data and exports
 
 Measurements are written under `data/`, including a `manifest.json`, full wavelength axes,
-individual raw exposures and applicable reference files. Derived reports are written under `reports/`.
+individual raw exposures and applicable reference files. With the camera cooler on, the manifest also
+holds `temperature_settle` (`start_c`, `end_c`, `target_c`, `duration_s`) from the wait before the dark.
+Review and ENVI pick a matching camera dark per frame. Derived reports are written under `reports/`.
 Finished runs can be packed losslessly into one HDF5 file (`python -m acquisition.archive <run>`);
 analysis reads archived and unarchived runs alike. See [validation](docs/VALIDATION.md#archiving-finished-runs-lossless).
 These directories are local and excluded from version control. No private measurement data is required

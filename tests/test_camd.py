@@ -8,7 +8,7 @@ import threading
 import time
 import numpy as np
 BASE=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 import devices.asi_camera as driver
 
 
@@ -16,7 +16,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='spectral-camd-test-') as tmp:
         root=Path(tmp)
         exe=root/'asi_camd'
-        src=BASE/'hsi/lamda_hsi'
+        src=BASE/'camera_daemon'
         subprocess.run(['c++','-std=c++17','-pthread','-D_MAC' if sys.platform=='darwin' else '-D_LIN',
                         '-I'+str(src/'ASI_linux_mac_SDK_V1.41/include'),
                         str(src/'src/asi_camd.cpp'),str(src/'src/camera.cpp'),

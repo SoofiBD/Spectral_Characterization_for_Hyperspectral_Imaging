@@ -107,8 +107,8 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    RAW16 frame goes to `data/camera_frame_<timestamp>/` (`frame_0000.npy` + `manifest.json` with device
    identity, applied settings, UTC times, shape, dtype, size and SHA-256). **Take Dark…** (real camera: asks
    you to block all light first) records one frame the same way into `data/camera_dark_<timestamp>/`
-   with kind `camera_dark`; use it in **Review ROI…** for scans taken without a dark, with the same
-   settings. Disconnect removes the preview folder.
+   with kind `camera_dark`; Review and ENVI find it automatically when it sits in the same `data/`
+   folder and matches a frame (see Review ROI…). Disconnect removes the preview folder.
    If the camera process ends (USB unplugged, driver crash, abort), the tab releases it and asks to reconnect.
 2. **Monochromator tab:** pick the COM port and click Connect. From here you can send GOTO, HOME,
    RESET, SET, POS and STATUS, type manual commands, and see the command history and the timestamped
@@ -145,6 +145,12 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    * **Measure background (dark) first** asks once (real hardware) to block the light, then takes one
      camera dark frame and, only if the HDX is selected, the HDX dark exposures. They are separate
      references (`camera_dark`, `hdx_dark`); no HDX dark is requested or recorded without the HDX.
+   * **Temperature settle wait:** if the camera cooler is on (real camera), the scan first waits until the
+     sensor temperature is stable, before the dark and the first point. It reads the temperature every 5 s
+     and is stable when all readings of the last 60 s lie within 0.3 °C, so the wait is at least 60 s. The
+     status line shows the current and target temperature. After 20 min without stability the scan fails;
+     Abort works during the wait. The result is stored as `temperature_settle` in `manifest.json`. With the
+     cooler off or in simulation there is no wait.
    * Each scan creates `data/run_<timestamp>/` for raw data only. The derived results are saved next
      to it as `data/run_<timestamp>_summary.csv` (CSV export refuses run folders);
      `dark.npz` and one numbered `.npz` per scan point preserve the full HDX wavelength axis
@@ -154,18 +160,28 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
      timestamps and the SHA-256 of every raw file. Every HDX exposure is written and recorded immediately, followed by the per-point aggregate
      and camera frame. Completed and partial points survive interruption; raw paths cannot be overwritten.
    * **ENVI Cube** writes `data/run_<timestamp>_envi_<stamp>/cube.hdr|raw|json` (a new folder per export; float32 BSQ,
-     forward points, camera dark subtracted) from the verified raw frames. For a run without its own
-     dark it offers a separate **Take Dark…** run (same checks as in the review) or raw counts.
+     forward points, camera dark subtracted) from the verified raw frames. Each band uses its own
+     matching dark (same rules as the review, below). If a band has no matching dark while dark candidates
+     exist, the export is refused and lists those bands; with no dark at all it writes raw counts.
      `cube.hdr` (cube version 5, with `camera frames per point`) also lists band names, reported wavelengths, units, direction, dark
-     source (own / separate run / none), dark/white status, camera model,
+     source per band (`dark source = {...}`; `cube.json` `bands[i]["dark"]`), dark/white status, camera model,
      serial, SDK, exposure, gain, offset, binning, ROI, ADC bit depth, RAW16 saturation level and the
      manifest SHA-256, all copied from the verified manifest; `cube.json` keeps the full records.
      `analysis.cube_export.read_envi_header` reads it back.
    * **Review ROI…** picks a run from a table of `data/` (status, kind, channels, range,
-     camera dark; Browse… for other folders) and opens a read-only review. A run without its own camera
-     dark can use a separate dark run (Camera tab → **Take Dark…**: same camera, settings and exposure,
-     temperature within ΔT) or be shown as raw counts without dark subtraction; white correction needs
-     darks for both runs. The review shows all frames on one common display scale at full resolution
+     camera dark; Browse… for other folders) and opens a read-only review without prompts. Each frame
+     gets its own dark: the run's own `camera_dark`, else a verified `camera_dark` run in the same `data/`
+     folder. A dark matches when camera, settings, exposure, shape and temperature (within ΔT) agree; the
+     nearest temperature wins, the run's own dark on a tie. When the run has candidate darks, each frame
+     label names its dark or says `NO MATCHING DARK (raw counts)`; a run with no candidate dark shows raw
+     counts everywhere (the dialog says so). A frame without a matching dark is shown as raw counts, but
+     its means, uncertainties and ratios are NaN (flag `no_matching_dark` in the ROI results; NaN signal
+     with `dark = none` in pixel spectrum rows) and it is left out of the curves; pixel and saturation
+     counts stay. To rescue a run without a usable dark, take a dark later:
+     Camera tab → **Take Dark…** with the same settings and exposure, at the scan temperature (see
+     `temperature_settle.end_c` in the manifest), and keep the folder in `data/`. It is found
+     automatically. A dark folder that cannot be used is skipped (an explicit dark passed through the analysis API that
+     cannot be used raises; the GUI never passes one). White correction needs darks for both runs. The review shows all frames on one common display scale at full resolution
      (zoom with the mouse wheel to see single pixels), two regions A/B (in pixels of the stored frame), their
      dark-subtracted means ± standard error and A/B versus set wavelength for forward and backward
      points. Saturated pixels inside a region, a denominator below 3 standard errors and an unknown
@@ -188,7 +204,7 @@ The camera is the primary device and the HDX is optional. Tabs: **Camera**, **Mo
    * **Load CSV…** reloads earlier results so you can re-plot them or build a new report.
 
 ## Scan sequence and session manifest
-`acquisition/coordinator.py` is the only code that moves the monochromator during a scan.
+`app/acquisition/coordinator.py` is the only code that moves the monochromator during a scan.
 Per point: `GOTO` → `OK:DONE:<pos>` within the move timeout → reported position must be within
 0.5 nm of the target → settle → optional HDX raw exposures → camera RAW16 frame → files written and
 hashed → `manifest.json` updated. `manifest.channels` lists the channels used (`camera`, `hdx`); the
@@ -202,7 +218,8 @@ error kept in `error`. Points already recorded are kept.
 (`running` while a scan is in progress; a `running` manifest that is left behind means the run was
 interrupted), `sample` and `note` (may be empty; absent in older runs), parameters (including `camera_frames`), device identity (port, HDX model/serial, camera model/serial/SDK),
 applied camera settings (exposure, gain, offset, bin, ROI, format, temperature), references
-(`hdx_dark`, `camera_dark` with their settings) and one entry per point (target/reported
+(`hdx_dark`, `camera_dark` with their settings), `temperature_settle` (`start_c`, `end_c`, `target_c`,
+`duration_s`; only when the cooler was on and the scan waited for a stable temperature) and one entry per point (target/reported
 wavelength, UTC times, file names, sizes, SHA-256). With several camera frames per point, `points[i].camera`
 and `references.camera_dark` hold the first frame's record plus a `frames` list of every repeat; with one
 frame the shape is unchanged. A frame record carries its own `settings` only when they differ from
@@ -213,15 +230,15 @@ archiving always re-hashes. Nothing resumes automatically.
 Optional white-reference runs can be acquired separately and selected for camera ENVI correction or separate white-normalized spectrometer exports. See [validation and calibration](VALIDATION.md).
 
 ## Camera process (asi_camd)
-The ASI SDK runs in a separate C++ process, `hsi/lamda_hsi/build/asi_camd`, which writes frames
+The ASI SDK runs in a separate C++ process, `camera_daemon/build/asi_camd`, which writes frames
 directly into the session folder (or the preview temp folder). One process is the only owner of the
 camera: the Camera tab's live view and a scan never use it at the same time. Build it once (macOS needs `brew install libusb pkg-config cmake`):
 ```bash
-cmake -S hsi/lamda_hsi -B hsi/lamda_hsi/build
-cmake --build hsi/lamda_hsi/build --target asi_camd
+cmake -S camera_daemon -B camera_daemon/build
+cmake --build camera_daemon/build --target asi_camd
 ```
 The Python client requires protocol version 4 (USB path in `READY`, `controls` in the `CONFIG` reply,
-`COOLER <on 0|1> <target_c>` command); rebuild `asi_camd` after updating. In simulation mode `devices/sim_camd.py` speaks the
+`COOLER <on 0|1> <target_c>` command); rebuild `asi_camd` after updating. In simulation mode `app/devices/sim_camd.py` speaks the
 same protocol. Other programs that open the camera or the monochromator port (for example the old
 ImGui controller from the separate `lamda_hsi` repository) must not run while this application is
 connected.
@@ -264,37 +281,44 @@ averaging or applying a different peak/FWHM/SNR method. A run without a valid da
 
 ## Project layout
 ```
-main.py                       entry point
-devices/monochromator.py      MonochromatorController + simulated serial device
-devices/ocean_hdx.py          OceanHDXController (seabreeze) + simulated HDX
-gui/main_window.py            main window, toolbar, event log, theme
-gui/guide.py                  Guide page, header wavelength ruler, control tooltips
-gui/monochromator_panel.py    serial control UI
-gui/camera_panel.py           camera UI: connect, live RAW16 view, settings, cooler, raw frame recording
-gui/camera_live.py            live-preview thread (frame statistics off the GUI thread) + camera handover
-gui/hdx_panel.py              optional HDX spectrometer UI + live plot
-acquisition/camera_measurement.py RAW16 frame checks + stationary camera frame recording
-acquisition/hdx_measurement.py stationary raw/dark recording
-gui/characterization_panel.py HSI Scan tab: parameters, results table, loading and exports
-gui/scan_worker.py            scan worker thread around the coordinator
-gui/scan_plots.py             scan result plots and plot export
-gui/workers.py                thread-pool / QThread helpers
-analysis/spectral_analysis.py line analysis + statistics
-analysis/report_generator.py  ReportLab PDF
-analysis/cube_export.py       ENVI cube from verified RAW16 frames
-analysis/roi_analysis.py      two-region camera analysis, presets, run list (Qt-free)
-analysis/references.py        dark/white matching rules (settings, temperature, exposure, shape) shared by ROI, ENVI and HDX white
-tools/hdx_diag.py             stand-alone HDX USB diagnostic (run with the app closed)
-gui/camera_review.py          run picker + read-only camera ROI review dialog
-acquisition/coordinator.py    scan state machine (single monochromator owner)
-acquisition/session.py        session folder, manifest, checksum verification
-acquisition/archive.py        lossless HDF5 archive of finished runs + reader used by analysis
-devices/asi_camera.py         asi_camd client (process, pipe protocol, abort)
-devices/sim_camd.py           simulated camera process
-hsi/lamda_hsi/src/asi_camd.cpp  C++ camera process (ASI SDK)
-hsi/lamda_hsi/                asi_camd build (CMake), ZWO SDK header and docs
-tests/test_simulation.py      headless end-to-end test
-tests/test_scan.py            coordinator: timeout, position, abort, recovery, calibration
+Top level:
+  main.py, run.sh, run.bat   start the app (macOS: tools/make_mac_app.sh builds a double-click app)
+  app/                       Python code: devices/, acquisition/, analysis/, gui/
+  camera_daemon/             C++ camera process asi_camd (ZWO SDK)
+  docs/  tests/  tools/      documentation, tests, helper scripts
+  data/  reports/  logs/     measurements and generated output (not in git)
+
+main.py                                entry point
+app/devices/monochromator.py           MonochromatorController + simulated serial device
+app/devices/ocean_hdx.py               OceanHDXController (seabreeze) + simulated HDX
+app/devices/asi_camera.py              asi_camd client (process, pipe protocol, abort)
+app/devices/sim_camd.py                simulated camera process
+app/acquisition/camera_measurement.py  RAW16 frame checks + stationary camera frame recording
+app/acquisition/hdx_measurement.py     stationary raw/dark recording
+app/acquisition/coordinator.py         scan state machine (single monochromator owner)
+app/acquisition/session.py             session folder, manifest, checksum verification
+app/acquisition/archive.py             lossless HDF5 archive of finished runs + reader used by analysis
+app/analysis/spectral_analysis.py      line analysis + statistics
+app/analysis/report_generator.py       ReportLab PDF
+app/analysis/cube_export.py            ENVI cube from verified RAW16 frames
+app/analysis/roi_analysis.py           two-region camera analysis, presets, run list (Qt-free)
+app/analysis/references.py             dark/white matching rules (settings, temperature, exposure, shape) shared by ROI, ENVI and HDX white
+app/gui/main_window.py                 main window, toolbar, event log, theme
+app/gui/guide.py                       Guide page, header wavelength ruler, control tooltips
+app/gui/monochromator_panel.py         serial control UI
+app/gui/camera_panel.py                camera UI: connect, live RAW16 view, settings, cooler, raw frame recording
+app/gui/camera_live.py                 live-preview thread (frame statistics off the GUI thread) + camera handover
+app/gui/hdx_panel.py                   optional HDX spectrometer UI + live plot
+app/gui/characterization_panel.py      HSI Scan tab: parameters, results table, loading and exports
+app/gui/scan_worker.py                 scan worker thread around the coordinator
+app/gui/scan_plots.py                  scan result plots and plot export
+app/gui/workers.py                     thread-pool / QThread helpers
+app/gui/camera_review.py               run picker + read-only camera ROI review dialog
+camera_daemon/src/asi_camd.cpp         C++ camera process (ASI SDK)
+camera_daemon/                         asi_camd build (CMake), ZWO SDK header and docs
+tools/hdx_diag.py                      stand-alone HDX USB diagnostic (run with the app closed)
+tests/test_simulation.py               headless end-to-end test
+tests/test_scan.py                     coordinator: timeout, position, abort, recovery, calibration
 ```
 
 Scan hardware I/O runs in a worker thread. Both controllers are guarded by locks held for the entire scan.

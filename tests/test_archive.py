@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 
 from acquisition.archive import ARCHIVE, ARCHIVE_INFO, archive_run, load_raw  # noqa: E402
 from acquisition.coordinator import ScanCoordinator  # noqa: E402

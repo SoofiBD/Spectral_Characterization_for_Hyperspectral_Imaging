@@ -14,10 +14,11 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 
 from acquisition.session import Session  # noqa: E402
 from analysis import roi_analysis as ra  # noqa: E402
+from analysis import references as refs  # noqa: E402
 
 SETTINGS = {"exposure_us": 1000, "gain": 10, "offset": 5, "bin": 1, "roi": [0, 0, 16, 8], "format": "RAW16",
             "temperature_c": 20.0}
@@ -89,6 +90,12 @@ def sha(path: Path) -> dict:
 
 
 class AnalysisTests(unittest.TestCase):
+    @staticmethod
+    def mutated(root, manifest):
+        """Rewrite a test run's manifest (its checksums stay valid: only camera metadata changes)."""
+        (root / "manifest.json").write_text(json.dumps(manifest))
+        return root
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="roi-test-"))
         self.frames = {("forward", 500.0): two_level(400, 200), ("forward", 550.0): two_level(600, 300),
@@ -140,9 +147,11 @@ class AnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exposure"):
             ra.load_camera_run(make_run(self.tmp / "exp", self.frames, exposure=2000))
         hot = make_run(self.tmp / "hot", self.frames, temperature=25.0)
-        with self.assertRaisesRegex(ValueError, "temperature"):
-            ra.load_camera_run(hot)
-        self.assertEqual(len(ra.load_camera_run(hot, temperature_tolerance_c=6).points), 5)
+        self.assertEqual(ra.load_camera_run(hot, temperature_tolerance_c=6).darks[0][0, 0], 100)
+        run = ra.load_camera_run(hot)  # dark 20 C, frames 25 C: loads, no dark fits
+        self.assertTrue(run.has_dark and run.darks == [None] * 5)
+        rows = ra.analyze(run, BOXES)
+        self.assertTrue(all("no_matching_dark" in r["flags"] and math.isnan(r["a_mean"]) for r in rows))
         tampered = make_run(self.tmp / "tampered", self.frames)
         np.save(tampered / "camera_dark.npy", np.zeros((8, 16), dtype="<u2"))
         with self.assertRaisesRegex(ValueError, "dark failed verification"):
@@ -154,7 +163,7 @@ class AnalysisTests(unittest.TestCase):
         bare = make_run(self.tmp / "bare", self.frames, dark=False)
         raw = ra.load_camera_run(bare)
         self.assertFalse(raw.has_dark)
-        self.assertEqual(raw.dark_source, {"kind": "none"})
+        self.assertEqual(raw.dark_sources, [None] * 5)
         row = ra.analyze(raw, BOXES)[0]
         self.assertAlmostEqual(row["a_mean"], 500.0)  # raw counts: signal 400 + offset/dark 100
         white = ra.load_camera_run(make_run(self.tmp / "w", {k: two_level(800, 800) for k in self.frames},
@@ -163,18 +172,43 @@ class AnalysisTests(unittest.TestCase):
             ra.analyze(raw, BOXES, white)
         dark = make_dark_run(self.tmp / "camera_dark_1")
         run = ra.load_camera_run(bare, dark_root=dark)
-        self.assertEqual(run.dark_source["kind"], "separate run")
+        self.assertEqual(run.dark_sources[0]["kind"], "separate run")
         self.assertAlmostEqual(ra.analyze(run, BOXES)[0]["a_mean"], 400.0)
         self.assertAlmostEqual(ra.analyze(run, BOXES, white)[0]["a_reflectance"], 0.5)
-        for name, other, why in (
-                ("gain", make_dark_run(self.tmp / "d_gain", gain=11), "settings"),
-                ("serial", make_dark_run(self.tmp / "d_serial", serial="S2"), "different camera"),
-                ("hot", make_dark_run(self.tmp / "d_hot", temperature=30.0), "temperature"),
-                ("sample", self.root, "camera dark")):
-            with self.assertRaisesRegex(ValueError, why, msg=name):
+        for name, other in (("gain", make_dark_run(self.tmp / "d_gain", gain=11)),
+                            ("serial", make_dark_run(self.tmp / "d_serial", serial="S2")),
+                            ("sample", self.root)):  # an unusable explicit dark is an error, not skipped
+            with self.assertRaises(ValueError, msg=name):
                 ra.load_camera_run(bare, dark_root=other)
-        with self.assertRaisesRegex(ValueError, "its own camera dark"):
-            ra.load_camera_run(self.root, dark_root=dark)
+        hot = make_dark_run(self.tmp / "d_hot", temperature=30.0)  # fits settings: only per-point unmatched rule
+        used = ra.load_camera_run(bare, dark_root=hot)  # only the sibling camera_dark_1 fits
+        self.assertEqual({used.dark_label(i) for i in range(5)}, {"camera_dark_1"})
+        both = ra.load_camera_run(self.root, dark_root=dark)  # own dark wins the tie
+        self.assertEqual({both.dark_label(i) for i in range(5)}, {"own"})
+
+    def test_unmatched_frames_flagged(self):
+        frames = {("forward", 500.0 + i): two_level(400, 200) for i in range(5)}
+        root = make_run(self.tmp / "sub" / "run", frames, dark_temperature=0.0)
+        m = json.loads((root / "manifest.json").read_text())
+        for i, p in enumerate(m["points"]):
+            p["camera"]["temperature_c"] = 0.0 if i < 3 else 8.0
+        run = ra.load_camera_run(self.mutated(root, m))
+        rows = ra.analyze(run, BOXES)
+        self.assertEqual([r["flags"] for r in rows[:3]], [""] * 3)
+        self.assertTrue(all("no_matching_dark" in r["flags"] for r in rows[3:]))
+        self.assertTrue(all(math.isfinite(r["a_mean"]) for r in rows[:3]))
+        self.assertTrue(all(math.isnan(r["a_mean"]) for r in rows[3:]))
+        self.assertEqual([r["dark"] for r in rows], ["own"] * 3 + ["none"] * 2)
+        self.assertTrue(all(math.isnan(r["signal"]) for r in ra.pixel_spectrum(run, 2, 3)[3:]))
+
+    def test_folder_dark_rescues_run(self):
+        folder = self.tmp / "sub"
+        root = make_run(folder / "run", self.frames, temperature=0.0, dark_temperature=10.3)
+        make_dark_run(folder / "dark_0", temperature=0.0)
+        run = ra.load_camera_run(root)
+        self.assertEqual({r["dark"] for r in ra.analyze(run, BOXES)}, {"dark_0"})
+        self.assertEqual(len({id(d) for d in run.darks}), 1)  # one shared array
+        self.assertAlmostEqual(ra.analyze(run, BOXES)[0]["a_mean"], 400.0)
 
     def test_pixel_csv_export(self):
         run = ra.load_camera_run(self.root)
@@ -295,11 +329,119 @@ class AnalysisTests(unittest.TestCase):
         (self.tmp / "data" / "not_a_run").mkdir()
         (self.tmp / "data" / "broken").mkdir()
         (self.tmp / "data" / "broken" / "manifest.json").write_text("{")
+        (self.tmp / "data" / "camera_dark").mkdir()  # Camera-tab frame: no wavelength (picker crashed on it)
+        (self.tmp / "data" / "camera_dark" / "manifest.json").write_text(json.dumps(
+            {"points": [{"index": 0, "direction": "stationary", "target_nm": None, "camera": {}}]}))
         runs = {r["name"]: r for r in ra.list_runs(self.tmp / "data")}
-        self.assertEqual(set(runs), {"run_a", "run_white", "broken"})
+        self.assertEqual(set(runs), {"run_a", "run_white", "broken", "camera_dark"})
+        self.assertEqual((runs["camera_dark"]["camera_points"], runs["camera_dark"]["range_nm"]), (1, None))
         self.assertEqual((runs["run_a"]["camera_points"], runs["run_a"]["range_nm"]), (5, (500.0, 600.0)))
         self.assertEqual(runs["run_white"]["kind"], "white")
         self.assertTrue(runs["broken"]["error"])
+
+
+class DarkMatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="dark-match-"))
+        self.frames = {("forward", 500.0): two_level(400, 200)}
+
+    def run_in_folder(self, name="runs", **kw):
+        """A sample run in its own folder (the folder scan must not see other tests' runs)."""
+        folder = self.tmp / name
+        root = make_run(folder / "sample", self.frames, **kw)
+        return folder, root
+
+    def match(self, root, temperature, tolerance=2.0, dark_root=None):
+        m = json.loads((root / "manifest.json").read_text())
+        rec = {**m["points"][0]["camera"], "temperature_c": temperature}
+        cands = refs.dark_candidates(root, m, dark_root)
+        return refs.match_dark(rec, m, (8, 16), cands, tolerance), cands
+
+    def test_own_dark_preferred_on_tie(self):
+        folder, root = self.run_in_folder()
+        make_dark_run(folder / "dark_a", temperature=20.0)
+        found, cands = self.match(root, 20.0)
+        self.assertEqual(len(cands), 2)
+        self.assertEqual(found.source["kind"], "own")
+        self.assertEqual(found.source["temperature_c"], 20.0)
+
+    def test_folder_dark_with_unknown_temperature_not_applied(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "dark_unknown", temperature=None)
+        found, cands = self.match(root, 20.0)
+        self.assertEqual(len(cands), 1)
+        self.assertIsNone(found)
+
+    def test_folder_dark_needs_known_frame_temperature(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "dark_known", temperature=20.0)
+        found, _ = self.match(root, None)
+        self.assertIsNone(found)
+
+    def test_own_dark_with_unknown_temperature_still_accepted(self):
+        _, root = self.run_in_folder(dark_temperature=None)
+        found, _ = self.match(root, 20.0)
+        self.assertEqual(found.source["kind"], "own")
+        found, _ = self.match(root, None)
+        self.assertEqual(found.source["kind"], "own")
+
+    def test_nearest_temperature_wins(self):
+        folder, root = self.run_in_folder(dark_temperature=10.0)
+        make_dark_run(folder / "dark_0", temperature=0.0)
+        make_dark_run(folder / "dark_5", temperature=5.0)
+        found, _ = self.match(root, 0.4)
+        self.assertEqual(found.source["kind"], "separate run")
+        self.assertEqual(found.source["temperature_c"], 0)
+        self.assertEqual(float(found.dark[0, 0]), 100.0)
+
+    def test_no_match_returns_none(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "dark_0", temperature=0.0)
+        make_dark_run(folder / "dark_10", temperature=10.3)
+        found, cands = self.match(root, 6.0)
+        self.assertEqual(len(cands), 2)
+        self.assertIsNone(found)
+
+    def test_explicit_dark_root_alongside_own_dark(self):
+        folder, root = self.run_in_folder(dark_temperature=10.0)
+        elsewhere = make_dark_run(self.tmp / "elsewhere" / "d", temperature=0.0)
+        found, _ = self.match(root, 0.0, dark_root=elsewhere)
+        self.assertEqual(found.source["session"], str(elsewhere.resolve()))
+
+    def test_candidates_skip_foreign_darks(self):
+        folder, root = self.run_in_folder(dark=False)
+        make_dark_run(folder / "d_serial", serial="S2")
+        make_dark_run(folder / "d_gain", gain=11)
+        make_dark_run(folder / "d_exp", exposure_us=2000)
+        found, cands = self.match(root, 20.0)
+        self.assertEqual(cands, [])
+        self.assertIsNone(found)
+
+    def test_sample_siblings_are_not_hashed(self):
+        folder, root = self.run_in_folder(dark=False)
+        other = make_run(folder / "other_sample", self.frames)
+        (other / "0000_forward_500nm.npy").unlink()  # load_verified would report a problem
+        make_dark_run(folder / "d_good")
+        seen = []
+        real = refs.load_verified
+        refs.load_verified = lambda r: (seen.append(Path(r).name), real(r))[1]
+        try:
+            _, cands = self.match(root, 20.0)
+        finally:
+            refs.load_verified = real
+        self.assertEqual(seen, ["d_good"])
+        self.assertEqual(len(cands), 1)
+
+    def test_candidates_skip_broken_runs(self):
+        folder, root = self.run_in_folder(dark=False)
+        (folder / "junk").mkdir()
+        (folder / "junk" / "manifest.json").write_text('{"')
+        bad = make_dark_run(folder / "d_bad")
+        np.save(bad / "frame_0000.npy", np.zeros((8, 16), dtype="<u2"))
+        make_dark_run(folder / "d_good", temperature=3.0)
+        _, cands = self.match(root, 3.0)
+        self.assertEqual([c.source["temperature_c"] for c in cands], [3.0])
+        self.assertTrue(cands[0].source["session"].endswith("d_good"))
 
 
 class ReviewDialogTests(unittest.TestCase):
@@ -352,7 +494,14 @@ class ReviewDialogTests(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows, ra.pixel_spectrum(dialog.run, x, y, dialog.white))
         self.assertIn("reflectance", rows[0])
-        self.assertIn("pixel frame (70, 9)", dialog.signal_plot.plotItem.titleLabel.text)
+        legend = [label.text for _, label in dialog.signal_plot.plotItem.legend.items]
+        self.assertIn("pixel (70, 9)", legend)
+        shown = dialog.run.points[dialog.choice.currentIndex()]["target_nm"]
+        self.assertEqual(dialog.cursors[0].value(), shown)  # cursor follows the shown frame
+        dialog._cursor_moved(type("C", (), {"value": lambda self: dialog.run.points[2]["target_nm"] + 0.4})())
+        self.assertEqual(dialog.run.points[dialog.choice.currentIndex()]["target_nm"],
+                         dialog.run.points[2]["target_nm"])  # dragging snaps to the nearest measured frame
+        self.assertIn(f"{dialog.run.points[2]['target_nm']:g} nm", dialog.cards["a"].text())
         dialog.mode.setCurrentIndex(0)  # counts mode keeps the pixel and drops reflectance
         self.assertNotIn("reflectance", dialog.pixel_rows[0])
         self.assertEqual(dialog.select_pixel(-1, 0), [])
@@ -369,6 +518,33 @@ class ReviewDialogTests(unittest.TestCase):
         self.assertTrue({"roi.json", "roi_signals.csv", "roi_signals.png", "roi_ratio.png",
                          "roi_frame.png"} <= {p.name for p in out.iterdir()})
         self.assertEqual(sha(root), before)
+        dialog.close()
+
+    def test_dialog_flags_unmatched_frame(self):
+        from gui.camera_review import CameraReview
+        frames = {("forward", 500.0 + i): two_level(400, 200) for i in range(5)}
+        root = make_run(self.tmp / "sub" / "run", frames, dark_temperature=0.0)
+        m = json.loads((root / "manifest.json").read_text())
+        for i, p in enumerate(m["points"]):
+            p["camera"]["temperature_c"] = 0.0 if i < 3 else 8.0
+        AnalysisTests.mutated(root, m)
+        dialog = CameraReview(root)
+        self.assertIn("2 without a matching dark", dialog.info.text())
+        self.assertIn("2 frames without a matching dark", dialog.mode.itemText(0))
+        self.assertTrue(all(math.isnan(r["a_mean"]) for r in dialog.rows[3:]))  # raw values never reach the plot
+        self.assertTrue(all(math.isfinite(r["a_mean"]) for r in dialog.rows[:3]))
+        dialog.show_frame(0)
+        self.assertIn("dark: own", dialog.frame_lbl.text())
+        scale = dialog.levels[1]
+        dialog.show_frame(3)
+        self.assertIn("NO MATCHING DARK (raw counts)", dialog.frame_lbl.text())
+        self.assertEqual(dialog.levels[1], scale)  # unmatched raw frames do not inflate the common scale
+        dialog.choice.setCurrentIndex(3)
+        text = dialog.read_pixel(2.5, 3.5)
+        self.assertIn("no matching dark", text)
+        self.assertNotIn("dark 0", text)
+        dialog.choice.setCurrentIndex(0)
+        self.assertIn("dark 100", dialog.read_pixel(2.5, 3.5))
         dialog.close()
 
     def test_invalid_white_is_reported_not_used(self):
@@ -413,7 +589,7 @@ class ReviewDialogTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(cp.busy)
 
-    def test_review_without_dark_offers_separate_dark(self):
+    def test_review_finds_folder_dark(self):
         import gui.characterization_panel as panel_module
         from PySide6.QtWidgets import QMessageBox
         from gui.camera_review import CameraReview, RunPicker
@@ -423,23 +599,17 @@ class ReviewDialogTests(unittest.TestCase):
         win = MainWindow(self.tmp, simulate=True)
         cp = win.char_panel
         picks, opened = [], []
-        original = RunPicker.choose, CameraReview.exec, QMessageBox.question
+        original = RunPicker.choose, CameraReview.exec
         try:
-            RunPicker.choose = classmethod(lambda cls, data_dir, parent=None, **kw:
-                                           picks.append(kw) or (dark if kw.get("kind") == "camera_dark" else root))
+            RunPicker.choose = classmethod(lambda cls, data_dir, parent=None, **kw: picks.append(kw) or root)
             CameraReview.exec = lambda dialog: opened.append(dialog)
-            for answer in (QMessageBox.No, QMessageBox.Yes):
-                QMessageBox.question = lambda *a, **k: answer
-                cp.review_camera()
-                self._wait_idle(cp)
-            raw, corrected = opened
-            self.assertEqual(raw.mode.itemText(0), "Raw counts (no dark)")
-            self.assertIn("No camera dark", raw.info.text())
-            self.assertEqual(corrected.run.dark_source["kind"], "separate run")
-            self.assertEqual(picks[-1]["kind"], "camera_dark")
-            self.assertIs(panel_module.QMessageBox, QMessageBox)
+            cp.review_camera()  # the folder dark next to the run is found without a question
+            self._wait_idle(cp)
+            (review,) = opened
+            self.assertEqual(review.run.dark_label(0), "camera_dark_1")
+            self.assertEqual(len(picks), 1)
         finally:
-            RunPicker.choose, CameraReview.exec, QMessageBox.question = original
+            RunPicker.choose, CameraReview.exec = original
             for dialog in opened:
                 dialog.close()
             win.close()

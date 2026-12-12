@@ -1,6 +1,6 @@
 # Device support and driver contracts
 
-The coordinator uses the interfaces in `devices/contracts.py`. Each device needs a driver
+The coordinator uses the interfaces in `app/devices/contracts.py`. Each device needs a driver
 for its SDK or protocol and lab validation before use.
 
 ## Included drivers
@@ -32,7 +32,7 @@ python main.py --camera-driver my_lab.camera:CameraClient \
 ```
 
 These options load executable Python code. They are never read from a measurement manifest.
-The factories and contracts are in `devices/contracts.py`. No change to the coordinator is needed.
+The factories and contracts are in `app/devices/contracts.py`. No change to the coordinator is needed.
 The default factories are `devices.asi_camera:ASICameraClient` and
 `devices.ocean_hdx:OceanHDXController`.
 
@@ -67,7 +67,7 @@ calibration design, not a silent conversion in this interface.
 ### Spectrometer factory
 
 Signature: `factory(sim_state, backend)`. The controller must implement the full `Spectrometer`
-protocol in `devices/contracts.py`, including the manual panel methods and dark state.
+protocol in `app/devices/contracts.py`, including the manual panel methods and dark state.
 `available_backends` may provide the GUI choices; `backend` records the selected driver.
 
 - All hardware operations and dark mutations use a `threading.RLock` named `_lock`.

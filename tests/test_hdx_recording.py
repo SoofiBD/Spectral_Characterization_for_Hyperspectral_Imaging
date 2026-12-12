@@ -7,7 +7,7 @@ import time
 import numpy as np
 
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 from acquisition.hdx_measurement import record_measurement
 from acquisition.session import load_verified, file_record
 from analysis.session_analysis import load_results

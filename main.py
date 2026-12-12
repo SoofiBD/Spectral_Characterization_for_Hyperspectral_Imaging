@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(BASE_DIR))
+sys.path.insert(0, str(BASE_DIR / "app"))  # code lives in app/; data, docs and logs stay here
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication

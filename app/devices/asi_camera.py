@@ -2,7 +2,7 @@
 
 The camera runs in its own process so the ASI SDK and full-resolution frames stay out of the GUI
 process. Frames are written by that process straight into the session directory as RAW16 .npy;
-only short status lines travel over the pipe. Protocol: see hsi/lamda_hsi/src/asi_camd.cpp.
+only short status lines travel over the pipe. Protocol: see camera_daemon/src/asi_camd.cpp.
 """
 
 from __future__ import annotations
@@ -16,8 +16,8 @@ import sys
 import threading
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parents[1]
-CAMD_EXE = BASE_DIR / "hsi" / "lamda_hsi" / "build" / "asi_camd"
+BASE_DIR = Path(__file__).resolve().parents[2]
+CAMD_EXE = BASE_DIR / "camera_daemon" / "build" / "asi_camd"
 SIM_CAMD = [sys.executable, str(Path(__file__).with_name("sim_camd.py"))]
 
 STARTUP_TIMEOUT_S = 15.0
@@ -89,9 +89,9 @@ class ASICameraClient:
     def __init__(self, simulate: bool = False, log_path: Path | None = None, index: int = 0):
         cmd = SIM_CAMD if simulate else [str(CAMD_EXE)]
         if not simulate and not CAMD_EXE.exists():
-            raise CameraError(f"{CAMD_EXE} not found. Build it: cmake -S hsi/lamda_hsi -B "
-                              "hsi/lamda_hsi/build && "
-                              "cmake --build hsi/lamda_hsi/build --target asi_camd")
+            raise CameraError(f"{CAMD_EXE} not found. Build it: cmake -S camera_daemon -B "
+                              "camera_daemon/build && "
+                              "cmake --build camera_daemon/build --target asi_camd")
         self.simulated = simulate
         self.log_path = Path(log_path) if log_path else None  # shown to the user when the camera is lost
         self._log = open(log_path, "ab") if log_path else subprocess.DEVNULL

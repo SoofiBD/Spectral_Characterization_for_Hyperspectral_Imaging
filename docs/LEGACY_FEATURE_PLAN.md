@@ -5,7 +5,7 @@ this application deliberately does not port as code. Its formulas are not reused
 applied masters without checking that they matched the frames, floored flat denominators at 1e-6 and
 clipped calibrated band TIFFs to uint16. Each item below needs a measurement design and operator-run
 lab validation before any code changes. None of them may break the rules in the project overview:
-raw files are never modified, one `asi_camd` process owns the camera, and `acquisition/coordinator.py`
+raw files are never modified, one `asi_camd` process owns the camera, and `app/acquisition/coordinator.py`
 alone moves the monochromator during a scan.
 
 Already ported (display, analysis or read-only): live histogram and display levels, pixel readout

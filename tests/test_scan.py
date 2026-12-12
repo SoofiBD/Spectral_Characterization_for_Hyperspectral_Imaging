@@ -4,6 +4,7 @@
 """
 
 import json
+import shutil
 import sys
 import tempfile
 import threading
@@ -11,11 +12,11 @@ import time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(BASE / "app"))
 
 import numpy as np
 
-from acquisition.coordinator import ScanCoordinator, State, validate_params
+from acquisition.coordinator import ScanAborted, ScanCoordinator, State, validate_params
 from acquisition.session import load_verified
 from analysis.cube_export import export_envi, read_envi_header
 from devices.asi_camera import ASICameraClient, CameraError
@@ -77,8 +78,8 @@ def test_single_point_end_to_end():
     h = read_envi_header(hdr)
     cam, settings = manifest["devices"]["camera"], manifest["camera_settings"]
     assert (h["samples"], h["lines"], h["bands"], h["data type"], h["interleave"]) == ("64", "32", "1", "4", "bsq")
-    assert h["cube version"] == "5" and h["units"] == "counts" and h["dark subtracted"] == "true"
-    assert h["dark source"] == "own"
+    assert h["cube version"] == "6" and h["units"] == "counts" and h["dark subtracted"] == "true"
+    assert h["dark source"] == ["own"]
     assert h["wavelength"] == ["500"] and h["band names"] == ["forward 500 nm"] and h["reported wavelength"] == ["500"]
     assert h["sensor type"] == cam["model"] and h["camera serial"] == cam["serial"] == "SIM0000"
     assert (int(h["exposure us"]), int(h["gain"]), int(h["offset"]), int(h["binning"])) == (
@@ -86,7 +87,7 @@ def test_single_point_end_to_end():
     assert [int(v) for v in h["camera roi"]] == settings["roi"] and h["camera format"] == "RAW16"
     assert int(h["adc bit depth"]) == cam["bit_depth"] and int(h["raw16 saturation"]) == cam["max_intensity"]
     info = json.loads((tmp / "cube" / "cube.json").read_text())
-    assert info["cube_version"] == "5" and h["manifest sha256"] == info["manifest_sha256"]
+    assert info["cube_version"] == "6" and h["manifest sha256"] == info["manifest_sha256"]
     assert info["camera"] == cam
     from analysis.cube_export import _text
     assert _text("run {a}\nb") == "run (a) b"  # braces/newlines would break the header syntax
@@ -590,39 +591,90 @@ def test_nm_scale_converts_commands_and_positions():
     assert sent == ["SET:402.348", "GOTO:809.553", "GOTO:505.97"], sent
 
 
-def test_envi_with_separate_dark_run():
-    """A scan without a dark uses a Take Dark run (same camera/settings) only when asked."""
+def _dark_fixture(tmp, **sample_over):
+    """Sample run without own dark in tmp/runs plus an exposure-2x Take Dark (never usable) next to it."""
     from acquisition.camera_measurement import record_camera_frame
-    tmp = Path(tempfile.mkdtemp())
+    runs = tmp / "runs"
+    runs.mkdir()
     mono = MonochromatorController(SimulationState())
     mono.connect("SIMULATED")
     cam = ASICameraClient(simulate=True, log_path=tmp / "camera.log")
     try:
-        sample = ScanCoordinator(mono, None, camera_params(stop=510, measure_dark=False), tmp / "sample", cam).run().root
+        sample = ScanCoordinator(mono, None, camera_params(stop=520, step=10, measure_dark=False, **sample_over),
+                                 runs / "sample", cam).run().root
         cam.configure(CAMERA["exposure_us"], CAMERA["gain"], CAMERA["offset"], CAMERA["bin"], CAMERA["roi"])
         dark = record_camera_frame(cam, tmp / "camera_dark_1", "camera_dark").root
         cam.configure(CAMERA["exposure_us"] * 2, CAMERA["gain"], CAMERA["offset"], CAMERA["bin"], CAMERA["roi"])
         other = record_camera_frame(cam, tmp / "camera_dark_2", "camera_dark").root
     finally:
         cam.close()
-    raw = export_envi(sample, tmp / "raw")
-    assert read_envi_header(raw)["dark subtracted"] == "false" and read_envi_header(raw)["dark source"] == "none"
-    hdr = export_envi(sample, tmp / "corrected", dark_session=dark)
-    h, info = read_envi_header(hdr), json.loads((hdr.parent / "cube.json").read_text())
-    assert h["dark subtracted"] == "true" and h["dark source"] == f"separate run {dark.name}"
-    assert info["dark_source"]["kind"] == "separate run" and info["dark_source"]["manifest"]["sha256"]
-    _, points, _ = load_verified(sample)
-    dark_frame = np.load(dark / "frame_0000.npy").astype(np.float32)
-    cube = np.fromfile(hdr.parent / "cube.raw", dtype="<f4").reshape(-1, *dark_frame.shape)
-    first = np.load(sample / sorted(points, key=lambda p: p["target_nm"])[0]["camera"]["file"])
-    assert np.array_equal(cube[0], first.astype(np.float32) - dark_frame)
-    for bad, why in ((other, "settings"), (sample, "camera dark")):
+    return sample, dark, other
+
+
+def test_envi_no_dark_raw():
+    """Without any candidate dark the export is raw counts."""
+    tmp = Path(tempfile.mkdtemp())
+    sample, _, other = _dark_fixture(tmp)
+    hdr = export_envi(sample, tmp / "raw")
+    h = read_envi_header(hdr)
+    assert h["dark subtracted"] == "false" and h["dark source"] == "none"
+    info = json.loads((hdr.parent / "cube.json").read_text())
+    assert all(b["dark"] is None for b in info["bands"])
+    for bad, why in ((other, "settings"), (sample, "camera dark")):  # an unusable explicit dark is an error
         try:
             export_envi(sample, tmp / f"bad_{bad.name}", dark_session=bad)
             raise AssertionError("mismatched dark accepted: " + bad.name)
         except ValueError as exc:
             assert why in str(exc), exc
-    print("ENVI with a separate Take Dark run: subtraction, provenance and mismatch checks OK")
+    print("ENVI without a candidate dark: raw counts OK")
+
+
+def test_envi_per_band_dark():
+    """A camera_dark run next to the run (and the explicit one) rescues every band of a run without own dark."""
+    tmp = Path(tempfile.mkdtemp())
+    sample, dark, _ = _dark_fixture(tmp)
+    folder = tmp / "folder"
+    folder.mkdir()
+    shutil.copytree(sample, folder / "sample")  # dark found in a dedicated parent folder
+    shutil.copytree(dark, folder / dark.name)
+    for hdr, name in ((export_envi(folder / "sample", tmp / "a"), dark.name),
+                      (export_envi(sample, tmp / "b", dark_session=dark), dark.name)):
+        h, info = read_envi_header(hdr), json.loads((hdr.parent / "cube.json").read_text())
+        assert h["dark subtracted"] == "true" and h["dark source"] == [name] * 3, h["dark source"]
+        assert all(b["dark"]["kind"] == "separate run" and b["dark"]["manifest"]["sha256"] for b in info["bands"])
+        dark_frame = np.load(dark / "frame_0000.npy").astype(np.float32)
+        cube = np.fromfile(hdr.parent / "cube.raw", dtype="<f4").reshape(-1, *dark_frame.shape)
+        _, points, _ = load_verified(sample)
+        first = np.load(sample / sorted(points, key=lambda p: p["target_nm"])[0]["camera"]["file"])
+        assert np.array_equal(cube[0], first.astype(np.float32) - dark_frame)
+    try:  # output inside a dark session that was used
+        export_envi(sample, dark / "out", dark_session=dark)
+        raise AssertionError("export inside the dark run accepted")
+    except ValueError as exc:
+        assert "outside" in str(exc)
+    print("ENVI per-band dark from folder/explicit dark runs OK")
+
+
+def test_envi_refuses_unmatched_bands():
+    """One band's dark fits, two do not: refuse, name both bands, write nothing."""
+    tmp = Path(tempfile.mkdtemp())
+    sample, dark, _ = _dark_fixture(tmp)
+    m = json.loads((sample / "manifest.json").read_text())
+    good = min(p["target_nm"] for p in m["points"])
+    for p in m["points"]:
+        p["camera"]["temperature_c"] = 20.0 if p["target_nm"] == good else 40.0
+    (sample / "manifest.json").write_text(json.dumps(m))
+    dm = json.loads((dark / "manifest.json").read_text())
+    dm["points"][0]["camera"]["temperature_c"] = 20.0
+    (dark / "manifest.json").write_text(json.dumps(dm))
+    try:
+        export_envi(sample, tmp / "out", dark_session=dark)
+        raise AssertionError("unmatched bands accepted")
+    except ValueError as exc:
+        bad = sorted(p["target_nm"] for p in m["points"] if p["target_nm"] != good)
+        assert all(f"{nm:g} nm (40 °C)" in str(exc) for nm in bad) and f"{good:g} nm" not in str(exc), exc
+    assert not (tmp / "out" / "cube.raw").exists() and not (tmp / "out" / "cube.hdr").exists()
+    print("ENVI refuses unmatched bands and writes nothing OK")
 
 
 def test_camera_repeat_frames_and_sample():
@@ -917,6 +969,111 @@ def test_failed_config_clears_camera_settings():
     finally:
         cam.close()
     print("failed CONFIG clears settings OK")
+
+class StubCooledCamera:
+    simulated = False
+
+    def __init__(self, temps, cooler_on=1, on_poll=None):
+        self.temps, self.calls, self.on_poll = iter(temps), 0, on_poll
+        self.settings = {"controls": {"cooler_on": {"value": cooler_on}, "target_temp_c": {"value": 0}}}
+
+    def set_cooler(self, on, target_c):
+        self.calls += 1
+        if self.on_poll:
+            self.on_poll(self.calls)
+        return {"temperature_c": next(self.temps)}
+
+
+def settle(cam):
+    coord = ScanCoordinator(None, None, {}, Path("."), camera=cam)
+    now = [0.0]
+    def sleep(s):
+        now[0] += s
+    return coord, lambda: coord._settle_temperature(sleep=sleep, clock=lambda: now[0])
+
+
+def test_settle_waits_until_stable():
+    def temps():
+        yield from (8, 6, 4, 2, 0.5)
+        while True:
+            yield 0.1
+    _, go = settle(StubCooledCamera(temps()))
+    r = go()
+    assert r["start_c"] == 8 and abs(r["end_c"] - 0.1) < 1e-9 and r["target_c"] == 0 and r["duration_s"] >= 60, r
+    print("settle waits until stable OK")
+
+
+def test_settle_timeout():
+    _, go = settle(StubCooledCamera(20 - 0.5 * i for i in range(10000)))
+    try:
+        go()
+        raise AssertionError("must time out")
+    except RuntimeError as e:
+        assert "20 min" in str(e) and "target 0" in str(e) and "last" in str(e), e
+    print("settle timeout OK")
+
+
+def test_settle_abort():
+    cam = StubCooledCamera(range(100, 0, -1))
+    coord, go = settle(cam)
+    cam.on_poll = lambda n: setattr(coord, "_abort", n >= 3)
+    try:
+        go()
+        raise AssertionError("must abort")
+    except ScanAborted:
+        assert cam.calls == 3
+    print("settle abort OK")
+
+
+def test_settle_skipped_cooler_off():
+    cam = StubCooledCamera([], cooler_on=0)
+    _, go = settle(cam)
+    assert go() is None and cam.calls == 0
+    print("settle skipped OK")
+
+
+def test_settle_no_target():
+    cam = StubCooledCamera([1])
+    cam.settings["controls"]["target_temp_c"] = {"value": None}
+    _, go = settle(cam)
+    try:
+        go()
+        raise AssertionError("must refuse")
+    except RuntimeError as e:
+        assert "no target temperature" in str(e), e
+    assert cam.calls == 0
+    print("settle no target OK")
+
+
+def test_settle_unreadable_temperature():
+    _, go = settle(StubCooledCamera([5, None]))
+    try:
+        go()
+        raise AssertionError("must refuse")
+    except RuntimeError as e:
+        assert "unreadable" in str(e), e
+    print("settle unreadable OK")
+
+
+def test_run_refreshes_camera_settings_after_settle():
+    tmp = Path(tempfile.mkdtemp())
+    coord, cam, _, points = run(tmp, use_camera=True, measure_dark=False)
+
+    before = []
+
+    def fake_settle():
+        before.append(dict(coord.session.manifest["camera_settings"]))
+        cam.settings["temperature_c"] = 3.5  # what the COOLER replies merge into camera.settings
+        return {"start_c": 8, "end_c": 3.5, "target_c": 0, "duration_s": 61.0}
+    coord._settle_temperature = fake_settle
+    session = coord.run()
+    cam.close()
+    m = session.manifest
+    assert m["temperature_settle"]["end_c"] == 3.5
+    assert m["camera_settings"]["temperature_c"] == 3.5 and before[0]["temperature_c"] != 3.5
+    for pt in m["points"]:
+        assert "settings" not in pt["camera"], pt["camera"].keys()
+    print("run refreshes camera settings after settle OK")
 
 
 if __name__ == "__main__":
